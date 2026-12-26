@@ -153,9 +153,10 @@ void main() {
 
         final plainHeight = tester.getSize(find.text(plain)).height;
         expect(tester.getSize(find.text(withEmoji)).height, plainHeight);
-        // Three lines of 17pt body text at the theme's line height, so the
-        // fixed height really did scale with the text.
-        expect(plainHeight, greaterThan(3 * 17 * textScale));
+        // Three lines of 17pt body text at the theme's 1.43 line height. A
+        // strut built from the theme's 14pt default would shrink both bubbles
+        // equally and slip past the check above.
+        expect(plainHeight, greaterThan(3 * 17 * 1.4 * textScale));
       },
     );
   }
