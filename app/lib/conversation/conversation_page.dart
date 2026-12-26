@@ -46,6 +46,7 @@ import '../wire/live_connection.dart';
 import '../wire/message.dart';
 import 'audio_bubble.dart';
 import 'bubble_background.dart';
+import 'bubble_meta.dart';
 import 'bubble_run.dart';
 import 'chat_separator.dart';
 import 'chat_info_page.dart';
@@ -354,13 +355,8 @@ class _MessageBodyState extends State<_MessageBody> {
   /// ends up unevenly spaced. The composer needs no strut of its own: a
   /// [TextField] forces one by default.
   @override
-  Widget build(BuildContext context) => Text.rich(
-    _span,
-    strutStyle: StrutStyle.fromTextStyle(
-      DefaultTextStyle.of(context).style.merge(widget.baseStyle),
-      forceStrutHeight: true,
-    ),
-  );
+  Widget build(BuildContext context) =>
+      Text.rich(_span, strutStyle: bubbleBodyStrut(context, widget.baseStyle));
 }
 
 /// Conversation detail pane for a single room. Reads messages from
@@ -2477,9 +2473,10 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         ? context.palette.bubbleUserText
         : context.palette.textPrimary;
     final highlightQuery = _searchQueryFor(m);
+    final bodyStyle = TextStyle(color: textColor, fontSize: _bodyFontSize);
     final text = _MessageBody(
       body: m.body,
-      baseStyle: TextStyle(color: textColor, fontSize: _bodyFontSize),
+      baseStyle: bodyStyle,
       linkStyle: TextStyle(
         color: textColor,
         fontSize: _bodyFontSize,
@@ -2496,24 +2493,18 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     final metaColor = mine
         ? context.palette.bubbleUserText.withValues(alpha: 0.55)
         : context.palette.textMuted;
+    final metaStyle = TextStyle(fontSize: 10, color: metaColor);
     final meta = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         if (m.edited) ...[
           Text(
             'edited',
-            style: TextStyle(
-              fontSize: 10,
-              fontStyle: FontStyle.italic,
-              color: metaColor,
-            ),
+            style: metaStyle.copyWith(fontStyle: FontStyle.italic),
           ),
           const SizedBox(width: 4),
         ],
-        Text(
-          clockTime(m.ts.toLocal(), use24h: _use24h),
-          style: TextStyle(fontSize: 10, color: metaColor),
-        ),
+        Text(clockTime(m.ts.toLocal(), use24h: _use24h), style: metaStyle),
         if (marker != null) ...[
           const SizedBox(width: 4),
           _markerWidget(marker),
@@ -2547,8 +2538,10 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
       alignment: WrapAlignment.end,
       crossAxisAlignment: WrapCrossAlignment.end,
       spacing: 6,
-      runSpacing: 2,
-      children: [text, meta],
+      children: [
+        text,
+        BubbleMetaLift(bodyStyle: bodyStyle, metaStyle: metaStyle, child: meta),
+      ],
     );
   }
 
