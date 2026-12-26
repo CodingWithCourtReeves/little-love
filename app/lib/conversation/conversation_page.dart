@@ -349,8 +349,18 @@ class _MessageBodyState extends State<_MessageBody> {
     return TextSpan(children: children);
   }
 
+  /// The forced strut gives every line the plain text's height. Without it, a
+  /// line grows to fit its enlarged emoji ([_inlineEmojiScale]) and a paragraph
+  /// ends up unevenly spaced. The composer needs no strut of its own: a
+  /// [TextField] forces one by default.
   @override
-  Widget build(BuildContext context) => Text.rich(_span);
+  Widget build(BuildContext context) => Text.rich(
+    _span,
+    strutStyle: StrutStyle.fromTextStyle(
+      DefaultTextStyle.of(context).style.merge(widget.baseStyle),
+      forceStrutHeight: true,
+    ),
+  );
 }
 
 /// Conversation detail pane for a single room. Reads messages from

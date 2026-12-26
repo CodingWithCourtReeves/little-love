@@ -112,4 +112,52 @@ void main() {
     final field = tester.widget<TextField>(find.byKey(const Key('composer')));
     expect(field.maxLines, 10);
   });
+
+  // Inline emoji are drawn larger than the words, which must not push their
+  // line apart from the ones around it. Checked at a larger Dynamic Type size
+  // too, since the fixed line height has to scale with the text.
+  for (final textScale in [1.0, 1.5]) {
+    testWidgets(
+      'an emoji does not make its line taller in a bubble (${textScale}x text)',
+      (tester) async {
+        tester.platformDispatcher.textScaleFactorTestValue = textScale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final container = ProviderContainer(
+          overrides: [
+            accountProvider.overrideWith((_) async => _account),
+            httpClientProvider.overrideWithValue(http.Client()),
+            readStateStoreProvider.overrideWithValue(_readStateStore),
+          ],
+        );
+        addTearDown(container.dispose);
+        container.read(inboxStateProvider.notifier).setRooms([_roomA()]);
+        const plain = 'one\ntwo\nthree';
+        const withEmoji = 'one\ntwo 😍\nthree';
+        container.read(messageStoreProvider('roomA').notifier).setAll([
+          Msg(
+            id: '1',
+            from: 'kaitlyn',
+            to: 'court',
+            body: plain,
+            ts: DateTime.utc(2026, 6, 9, 17, 3),
+          ),
+          Msg(
+            id: '2',
+            from: 'kaitlyn',
+            to: 'court',
+            body: withEmoji,
+            ts: DateTime.utc(2026, 6, 9, 17, 4),
+          ),
+        ]);
+        await _pump(tester, container);
+
+        final plainHeight = tester.getSize(find.text(plain)).height;
+        expect(tester.getSize(find.text(withEmoji)).height, plainHeight);
+        // Three lines of 17pt body text at the theme's 1.43 line height. A
+        // strut built from the theme's 14pt default would shrink both bubbles
+        // equally and slip past the check above.
+        expect(plainHeight, greaterThan(3 * 17 * 1.4 * textScale));
+      },
+    );
+  }
 }
