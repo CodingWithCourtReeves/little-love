@@ -55,7 +55,7 @@ void main() {
         outboxDrainProvider.overrideWith(
           (ref) => OutboxDrain(
             store: store,
-            send: (_, _, _) {},
+            send: (_) {},
             messages: (roomId) =>
                 ref.read(messageStoreProvider(roomId).notifier),
           ),

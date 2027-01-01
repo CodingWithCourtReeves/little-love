@@ -1,19 +1,40 @@
 # APNs push notifications
 
-When a partner sends a message and the recipient has **no live WebSocket
-session**, the server delivers a content-free, brand-styled iOS push that — on
-tap — opens the specific room. Push is reached directly from Rust via the `a2`
-crate with token auth (`.p8`). No Firebase, no Google.
+When a partner sends a message, the server delivers a content-free iOS push to
+the recipient's phones, which on tap opens the specific room. It does so even
+when they have a live WebSocket session: iOS keeps a backgrounded app's socket
+open for a while, so the app itself hides the banner when it's in front. Push is
+reached directly from Rust via the `a2` crate with token auth (`.p8`). No
+Firebase, no Google.
 
 The notification is deliberately generic and carries no message content (E2EE:
-the server only ever sees ciphertext):
+the server only ever sees ciphertext). The sender labels each `Send` (`notify`,
+`unsends`), and that decides what goes out:
 
-- title: `Little Love`
-- body: `💜 Your partner sent you a message`
+| `notify` | Counts as unread | Push |
+| --- | --- | --- |
+| `message`, absent or unknown | yes | `Little Love` / `💜 Your partner sent you a message` |
+| `reaction` | no | `Little Love` / `💜 Your partner reacted to a message` |
+| `silent` | no | none, or the new badge alone if it `unsends` an unread message |
+
+Two more things lower the count, and each sends the new badge alone, with no text
+or sound:
+
+- **Reading.** When a `MarkRead` covers messages that counted, the reader's own
+  phones get it: the others, and the same phone if the message's push lands after
+  the read. A repeated `MarkRead` sends nothing.
+- **Deleting a channel.** Every member who had unread messages there gets it.
+
+The badge is the account's total unread count (`Store::unread_count`), the same
+count the app gets per room in `Unread` frames. If it can't be read, the push
+goes out without a badge, and a badge-only push waits for a retry. Counting and
+sending a push happen under one lock per account (`src/notify.rs`), so an older
+count is never sent to APNs after a newer one. `Unread` frames have their own
+lock, so an open app never waits for APNs.
 
 The only payload metadata is the opaque `room_id` (custom data, for the tap
-deep-link). The push sets `mutable-content: 1` so the on-device Notification
-Service Extension can attach the current palette's artwork.
+deep-link). A push with text sets `mutable-content: 1` so the on-device
+Notification Service Extension can attach the current palette's artwork.
 
 ## Server configuration
 
@@ -60,8 +81,17 @@ startup when it loaded successfully. Absent file → push simply stays disabled.
 
 APNs reports a permanently-dead token via a 410 `Unregistered`, or a 400
 `BadDeviceToken` / `DeviceTokenNotForTopic`. On any of these the server deletes
-that token row (`device_push_tokens`). Other non-2xx responses are treated as
-transient and the token is kept.
+that token row (`device_push_tokens`). Other failures are treated as transient,
+including no answer within 5 seconds: the token is kept and the push is tried
+again after 1, 5 and 30 seconds, with the badge counted again each time. Only the
+phones that failed are tried again, by device id, so a phone that got a new token
+meanwhile is still reached. A push for a message that has been read or unsent by
+then is dropped, and so is one for a reaction whose channel was deleted. Retries
+are in memory, so a server restart loses them.
+
+A phone belongs to one account at a time, and a token to one device: registering
+removes the same device from every other account, and the same token from every
+other device id.
 
 ## Manual on-device verification matrix
 

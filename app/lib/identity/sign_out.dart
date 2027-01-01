@@ -12,10 +12,13 @@ import '../conversation/staged_media_store.dart';
 import '../diagnostics/crash_reporting.dart';
 import '../inbox/active_room_provider.dart';
 import '../inbox/inbox_state.dart';
+import '../inbox/read_report.dart';
 import '../inbox/read_state_provider.dart';
+import '../inbox/server_unread.dart';
 import '../outbox/outbox_store.dart';
 import '../profile/profile_publish_cache.dart';
 import '../profile/profile_store.dart';
+import '../push/push_registration.dart';
 import 'providers.dart';
 
 /// Deletes the on-disk decrypted media cache. A missing folder is fine. A
@@ -37,7 +40,32 @@ final attachmentCacheWipeProvider = Provider<Future<void> Function()>(
 /// file, and the outbox queue, then invalidates [accountProvider] — which
 /// cascades to tear down the live socket and identity (both watch it).
 Future<void> signOut(WidgetRef ref) async {
+  var keyGone = false;
+  try {
+    await _signOut(ref, onKeyGone: () => keyGone = true);
+  } catch (_) {
+    if (keyGone) {
+      // Too late to stay signed in. Notifications stay off, and the socket and
+      // identity, which both watch this, go down. Signing out again finishes it.
+      ref.invalidate(accountProvider);
+    } else {
+      // Still signed in, so this phone should go on getting notifications:
+      // start over with registering it.
+      ref.invalidate(signingOutProvider);
+      ref.invalidate(pushRegistrationProvider);
+    }
+    rethrow;
+  }
+}
+
+Future<void> _signOut(
+  WidgetRef ref, {
+  required void Function() onKeyGone,
+}) async {
   final username = ref.read(accountProvider).valueOrNull?.username;
+
+  // While the connection is still up.
+  await ref.read(pushUnregisterProvider)();
 
   // Cut off photos being sent first and wait until they have let go, so nothing
   // below races with them.
@@ -73,8 +101,11 @@ Future<void> signOut(WidgetRef ref) async {
   if (username != null) {
     await ref.read(keystoreProvider).delete('llove.master.$username');
   }
+  onKeyGone();
   await ref.read(accountLocalStoreProvider).delete();
-  await ref.read(readStateStoreProvider).clear();
+  // Best-effort: these are only times a chat was last read, and stopping here
+  // would leave this account's state in memory for the next one.
+  await ref.read(readStateStoreProvider).clear().catchError((_) {});
   // Drop the persisted avatar descriptor/blob key, or a new account on this
   // device would re-publish the previous user's avatar (ensureAvatarUploaded
   // short-circuits on the cache hit before reading the new avatarPath).
@@ -93,6 +124,9 @@ Future<void> signOut(WidgetRef ref) async {
   ref.invalidate(inboxStateProvider);
   ref.invalidate(inboxSyncedProvider);
   ref.invalidate(readStateProvider);
+  ref.invalidate(readReportProvider);
+  ref.invalidate(serverUnreadProvider);
+  ref.invalidate(freshUnreadProvider);
   // clear() above closed this instance to late saves; the next account needs a
   // new one.
   ref.invalidate(readStateStoreProvider);

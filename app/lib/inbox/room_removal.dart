@@ -17,7 +17,9 @@ import '../diagnostics/crash_reporting.dart';
 import '../outbox/outbox_store.dart';
 import '../profile/profile_publish_cache.dart';
 import 'inbox_state.dart';
+import 'read_report.dart';
 import 'read_state_provider.dart';
+import 'server_unread.dart';
 
 /// Take [roomId] out of the inbox. Synchronous, so the row is gone in the
 /// same frame the deletion is applied.
@@ -48,6 +50,8 @@ Future<void> purgeRoomLocally(Ref ref, String roomId) async {
     reportFault(e, st, context: 'room_purge');
   }
   ref.read(readStateProvider.notifier).forget(roomId);
+  ref.read(readReportProvider.notifier).forget(roomId);
+  ref.read(serverUnreadProvider.notifier).forget(roomId);
   ref.read(roomKeyCacheProvider).invalidate(roomId);
   ref.invalidate(messageStoreProvider(roomId));
   ref.invalidate(roomHydratedProvider(roomId));

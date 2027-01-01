@@ -708,11 +708,7 @@ class CallController with WidgetsBindingObserver {
       clientMsgId: clientMsgId,
     );
     final store = await _ref.read(outboxStoreProvider.future);
-    await store.enqueue(
-      clientMsgId: clientMsgId,
-      roomId: roomId,
-      bodies: frame.bodies,
-    );
+    await store.enqueueFrame(frame);
     // Kick the outbox so the call-log actually sends now (enqueue alone just
     // persists it; the drain is what pushes it over the wire).
     await _ref.read(outboxDrainProvider).kick();

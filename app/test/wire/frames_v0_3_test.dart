@@ -260,4 +260,30 @@ void main() {
     expect(j['room_id'], '01J');
     expect(j['up_to_message_id'], '01JZ');
   });
+
+  test('SendFrame leaves out the label an older queued send lacks', () {
+    final json = const SendFrame(
+      roomId: 'r1',
+      bodies: {},
+      clientMsgId: 'a',
+    ).toJson();
+    expect(json.containsKey('notify'), isFalse);
+    expect(json.containsKey('unsends'), isFalse);
+  });
+
+  test('parses Unread, with and without the read it confirms', () {
+    final plain =
+        RoomServerFrame.fromJson({'kind': 'Unread', 'room_id': 'r', 'count': 3})
+            as UnreadFrame;
+    expect((plain.roomId, plain.count, plain.readUpTo), ('r', 3, null));
+    final reply =
+        RoomServerFrame.fromJson({
+              'kind': 'Unread',
+              'room_id': 'r',
+              'count': 0,
+              'read_up_to': '01J',
+            })
+            as UnreadFrame;
+    expect(reply.readUpTo, '01J');
+  });
 }

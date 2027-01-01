@@ -71,6 +71,34 @@ pub enum AuthServerFrame {
     Error { code: String, message: String },
 }
 
+/// What a `Send` is, as far as the recipient's unread count and notification
+/// go. It says nothing about the content.
+///
+/// Read through [`serde_json::Value`] because a derived enum refuses a value it
+/// doesn't know, and that would drop the whole `Send`: a lost message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", from = "serde_json::Value")]
+pub enum SendNotify {
+    /// Counts as unread and pushes. Also what an absent or unknown value means:
+    /// one notification too many beats a message nobody hears about.
+    #[default]
+    Message,
+    /// Pushes "reacted to a message", doesn't count.
+    Reaction,
+    /// Neither counts nor pushes.
+    Silent,
+}
+
+impl From<serde_json::Value> for SendNotify {
+    fn from(value: serde_json::Value) -> Self {
+        match value.as_str() {
+            Some("reaction") => Self::Reaction,
+            Some("silent") => Self::Silent,
+            _ => Self::Message,
+        }
+    }
+}
+
 /// Post-Authenticated client frames (spec §8.2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -89,6 +117,16 @@ pub enum RoomClientFrame {
         /// Map from recipient `x25519_pub_b64` to the addressed ciphertext (spec §6.2).
         bodies: HashMap<String, String>,
         client_msg_id: Uuid,
+        /// What the recipient should be told. The server can't read the body,
+        /// so the sender says. Absent from older apps, which reads as a
+        /// message.
+        #[serde(default)]
+        notify: SendNotify,
+        /// The server id of the message this send takes back, so that one
+        /// stops counting as unread. Only honoured for the sender's own
+        /// message in this room.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unsends: Option<String>,
     },
     RequestUpload {
         request_id: Uuid,
@@ -286,6 +324,19 @@ pub enum RoomServerFrame {
     ReadMarker {
         room_id: String,
         read_up_to: DateTime<Utc>,
+    },
+
+    /// How many unread messages the account has in `room_id`: the one count the
+    /// app shows. Sent to every session of the account on Subscribe (after the
+    /// replay), after every `MarkRead`, and whenever a `Send` or an unsend
+    /// changes it. Clients older than this frame drop it as an unknown kind.
+    Unread {
+        room_id: String,
+        count: i64,
+        /// Only on the answer to a `MarkRead`: its `up_to_message_id`, so the
+        /// app knows that read was saved and can stop repeating it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_up_to: Option<String>,
     },
 
     /// Relayed presence: `from` is composing (or stopped) in `room_id`. Not
@@ -596,7 +647,12 @@ mod tests {
                 room_id,
                 bodies,
                 client_msg_id,
+                notify,
+                unsends,
             } => {
+                // An older app sends neither label: it counts as a message.
+                assert_eq!(notify, SendNotify::Message);
+                assert!(unsends.is_none());
                 assert_eq!(room_id, "01J");
                 assert_eq!(bodies.len(), 2);
                 assert_eq!(bodies["AAAA"], "ct1");
@@ -605,6 +661,84 @@ mod tests {
             }
             _ => panic!("expected Send"),
         }
+    }
+
+    /// The `notify` a Send frame carrying this raw JSON value parses to.
+    fn parsed_notify(raw_value: &str) -> SendNotify {
+        let raw = format!(
+            r#"{{"kind":"Send","room_id":"01J","bodies":{{}},"client_msg_id":"7c4e1c8a-7e7e-4b7a-9f23-1a0a17070707","notify":{raw_value}}}"#
+        );
+        match serde_json::from_str::<RoomClientFrame>(&raw) {
+            Ok(RoomClientFrame::Send { notify, .. }) => notify,
+            other => panic!("expected Send for notify {raw_value}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_every_send_notify_value() {
+        assert_eq!(parsed_notify(r#""message""#), SendNotify::Message);
+        assert_eq!(parsed_notify(r#""reaction""#), SendNotify::Reaction);
+        assert_eq!(parsed_notify(r#""silent""#), SendNotify::Silent);
+    }
+
+    #[test]
+    fn an_unknown_notify_is_a_message_and_never_drops_the_send() {
+        for raw in [r#""sparkle""#, r#""Silent""#, r#""""#, "null", "7", "{}"] {
+            assert_eq!(parsed_notify(raw), SendNotify::Message, "{raw}");
+        }
+    }
+
+    #[test]
+    fn send_frame_round_trips_its_labels() {
+        let frame = RoomClientFrame::Send {
+            room_id: "01J".into(),
+            bodies: HashMap::new(),
+            client_msg_id: Uuid::nil(),
+            notify: SendNotify::Silent,
+            unsends: Some("01JTARGET".into()),
+        };
+        let s = serde_json::to_string(&frame).unwrap();
+        assert!(s.contains(r#""notify":"silent""#), "{s}");
+        assert!(s.contains(r#""unsends":"01JTARGET""#), "{s}");
+        match serde_json::from_str(&s).unwrap() {
+            RoomClientFrame::Send {
+                notify, unsends, ..
+            } => {
+                assert_eq!(notify, SendNotify::Silent);
+                assert_eq!(unsends.as_deref(), Some("01JTARGET"));
+            }
+            other => panic!("expected Send, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unread_frame_matches_the_wire_contract() {
+        let answer = RoomServerFrame::Unread {
+            room_id: "01JROOM".into(),
+            count: 3,
+            read_up_to: Some("01JMSG".into()),
+        };
+        let json = serde_json::to_value(&answer).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "Unread", "room_id": "01JROOM", "count": 3, "read_up_to": "01JMSG"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<RoomServerFrame>(json).unwrap(),
+            answer
+        );
+
+        let change = RoomServerFrame::Unread {
+            room_id: "01JROOM".into(),
+            count: 0,
+            read_up_to: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&change).unwrap(),
+            serde_json::json!({ "kind": "Unread", "room_id": "01JROOM", "count": 0 })
+        );
     }
 
     #[test]

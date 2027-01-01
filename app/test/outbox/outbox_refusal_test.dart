@@ -50,7 +50,7 @@ void main() {
 
   OutboxDrain newDrain() => OutboxDrain(
     store: store,
-    send: (_, _, id) => sent.add(id),
+    send: (frame) => sent.add(frame.clientMsgId),
     messages: messages,
   );
 

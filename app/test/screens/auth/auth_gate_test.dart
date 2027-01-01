@@ -18,6 +18,7 @@ import 'package:littlelove/inbox/inbox_state.dart';
 import 'package:littlelove/inbox/read_state_store.dart';
 import 'package:littlelove/outbox/outbox_store.dart';
 import 'package:littlelove/pairing/pairing_transport.dart';
+import 'package:littlelove/push/push_registration.dart';
 import 'package:littlelove/screens/auth/auth_gate.dart';
 import 'package:littlelove/wire/frames.dart';
 import 'package:littlelove/wire/live_connection.dart';
@@ -57,6 +58,13 @@ class _FakeReadStateStore implements ReadStateStore {
 /// No-op message store so sign-out's `clear()` doesn't hit the keychain/ffi
 /// under the widget-test binding.
 class _FakeMessageDb implements MessageDb {
+  @override
+  Future<Map<String, String>> pendingReads() async => const {};
+  @override
+  Future<void> savePendingRead(String roomId, String upTo) async {}
+  @override
+  Future<void> removePendingRead(String roomId, String upTo) async {}
+
   @override
   Future<List<MediaUpload>> uploads() async => const [];
   @override
@@ -208,6 +216,8 @@ void main() {
           inboxSyncedProvider.overrideWith((ref) => true),
           // Real file I/O never completes in the fake-async zone.
           attachmentCacheWipeProvider.overrideWithValue(() async {}),
+          // No platform to unregister from.
+          pushUnregisterProvider.overrideWithValue(() async {}),
         ],
         child: const MaterialApp(home: AuthGate()),
       ),

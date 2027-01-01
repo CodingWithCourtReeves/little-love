@@ -1,9 +1,12 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:littlelove/attachment/attachment_descriptor.dart';
 import 'package:littlelove/channel/channel_picture.dart';
 import 'package:littlelove/conversation/link_preview.dart';
 import 'package:littlelove/conversation/message_content.dart';
 import 'package:littlelove/conversation/reply_ref.dart';
+import 'package:littlelove/wire/frames.dart';
 
 void main() {
   test('text encodes to a versioned envelope and decodes back', () {
@@ -311,5 +314,26 @@ void main() {
     expect((MessageContent.decode('hello') as TextContent).text, 'hello');
     const v2 = '{"v":2,"kind":"text","text":"x"}';
     expect((MessageContent.decode(v2) as TextContent).text, v2);
+  });
+
+  test('only conversation turns notify as a message', () {
+    SendNotify of(Map<String, Object?> j) =>
+        MessageContent.decode(jsonEncode({'v': 1, ...j})).notify;
+
+    expect(of({'kind': 'text', 'text': 'hi'}), SendNotify.message);
+    expect(MessageContent.decode('plain').notify, SendNotify.message);
+    expect(
+      of({'kind': 'reaction', 'target': 'm', 'emoji': '💜'}),
+      SendNotify.reaction,
+    );
+    // Taking a reaction away is not news.
+    expect(
+      of({'kind': 'reaction', 'target': 'm', 'emoji': ''}),
+      SendNotify.silent,
+    );
+    expect(of({'kind': 'edit', 'target': 'm', 'text': 'x'}), SendNotify.silent);
+    expect(of({'kind': 'delete', 'target': 'm'}), SendNotify.silent);
+    expect(of({'kind': 'call', 'call_id': 'c'}), SendNotify.silent);
+    expect(of({'kind': 'channel_update', 'name': 'n'}), SendNotify.silent);
   });
 }

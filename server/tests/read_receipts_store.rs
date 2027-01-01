@@ -25,6 +25,7 @@ async fn send_one(
                 body: body.into(),
                 ts: chrono::Utc::now(),
                 read: false,
+                counts: true,
             })
             .await
             .unwrap();
@@ -47,8 +48,8 @@ async fn mark_read_flips_partner_rows_and_reports_senders() {
 
     // Both of court's messages flipped, each attributed to court.
     assert_eq!(flipped.len(), 2);
-    assert!(flipped.iter().all(|(_, from)| *from == court));
-    let mut ids: Vec<&str> = flipped.iter().map(|(id, _)| id.as_str()).collect();
+    assert!(flipped.iter().all(|row| row.from_account_id == court));
+    let mut ids: Vec<&str> = flipped.iter().map(|row| row.id.as_str()).collect();
     ids.sort();
     assert_eq!(ids, vec![id1.as_str(), id2.as_str()]);
 

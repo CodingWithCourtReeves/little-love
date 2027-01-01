@@ -202,6 +202,12 @@ sealed class RoomServerFrame {
           roomId: json['room_id'] as String,
           readUpTo: DateTime.parse(json['read_up_to'] as String).toUtc(),
         );
+      case 'Unread':
+        return UnreadFrame(
+          roomId: json['room_id'] as String,
+          count: json['count'] as int,
+          readUpTo: json['read_up_to'] as String?,
+        );
       case 'Typing':
         return TypingFrame(
           roomId: json['room_id']! as String,
@@ -397,6 +403,19 @@ class ReadMarkerFrame extends RoomServerFrame {
   final DateTime readUpTo;
 }
 
+/// How many messages are unread in [roomId], by the server's count: the one
+/// the app-icon badge, the home list and push notifications all show. Mirrors
+/// `RoomServerFrame::Unread` in server/src/wire.rs.
+class UnreadFrame extends RoomServerFrame {
+  const UnreadFrame({required this.roomId, required this.count, this.readUpTo});
+  final String roomId;
+  final int count;
+
+  /// Set when this answers a [MarkReadFrame]: the id it read up to, now saved
+  /// by the server.
+  final String? readUpTo;
+}
+
 class RoomErrorFrame extends RoomServerFrame {
   const RoomErrorFrame({
     required this.code,
@@ -580,11 +599,27 @@ class SubscribeFrame {
   };
 }
 
+/// What the partner's phone should make of a send. The server can't read a
+/// message, so the sender says whether it is one. Mirrors `notify` on
+/// `RoomClientFrame::Send` in server/src/wire.rs.
+enum SendNotify {
+  /// A conversation turn: counts as unread and shows a notification.
+  message,
+
+  /// Shows a notification but doesn't count as unread.
+  reaction,
+
+  /// Neither: an edit, an unsend, a call log row, a channel change.
+  silent,
+}
+
 class SendFrame {
   const SendFrame({
     required this.roomId,
     required this.bodies,
     required this.clientMsgId,
+    this.notify,
+    this.unsends,
   });
 
   /// The longest body the server takes, per recipient. Mirrors MAX_BODY_BYTES
@@ -597,11 +632,21 @@ class SendFrame {
   final Map<String, String> bodies;
   final String clientMsgId;
 
+  /// Null only for a send queued by a build that didn't label them; the server
+  /// takes that as [SendNotify.message].
+  final SendNotify? notify;
+
+  /// The server id of the message this send takes back, so it stops counting
+  /// as unread.
+  final String? unsends;
+
   Map<String, Object?> toJson() => <String, Object?>{
     'kind': 'Send',
     'room_id': roomId,
     'bodies': bodies,
     'client_msg_id': clientMsgId,
+    if (notify != null) 'notify': notify!.name,
+    if (unsends != null) 'unsends': unsends,
   };
 }
 

@@ -25,9 +25,10 @@ use crate::invites::{
     create_invite_record, default_expiry, lookup_invite, mark_consumed, qr_png_base64,
     room_for_invite, InviteState,
 };
+use crate::notify::{send_unread, spawn_push, PushReason, Target};
 use crate::profiles::{profile_for_account, upsert_profile};
-use crate::push::{PushMessage, PushSender, SendOutcome};
-use crate::push_tokens::{delete_token, delete_token_value, tokens_for_account, upsert_token};
+use crate::push::{PushAlert, PushMessage, PushSender, SendOutcome};
+use crate::push_tokens::{delete_token, delete_token_value, upsert_token};
 use crate::rooms::{
     account_id_by_username, create_room_with_members, delete_room_unless_last, is_member,
     leave_room, list_rooms_for_account, members_for_room, partner_account_id_for,
@@ -35,10 +36,10 @@ use crate::rooms::{
     DeleteRoomOutcome, Member, MonogamyError, PairError,
 };
 use crate::routing::Routing;
-use crate::store::{MessageRow, Store};
+use crate::store::{MessageRow, Store, Unsend};
 use crate::wire::{
     error_codes, AuthClientFrame, AuthServerFrame, IdentifyPayload, Member as WireMember,
-    PendingInvite, RoomClientFrame, RoomServerFrame,
+    PendingInvite, RoomClientFrame, RoomServerFrame, SendNotify,
 };
 use littlelove_crypto::invite::{decode_code, generate_invite, sha256};
 use littlelove_crypto::sig::{
@@ -85,6 +86,8 @@ pub struct AppState {
     /// Call invites held for callees not yet (re)connected — delivered when the
     /// callee's WS comes up (e.g. after a VoIP-push cold start).
     pub pending_calls: Arc<crate::calls::PendingCalls>,
+    /// Unread counts and pushes: their order and their retries.
+    pub notify: Arc<crate::notify::Notify>,
 }
 
 /// WSS close code for auth failures (spec §3.3 step 6).
@@ -286,8 +289,16 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     room_id,
                     bodies,
                     client_msg_id,
+                    notify,
+                    unsends,
                 }) => {
-                    handle_send(&state, &me, &room_id, bodies, client_msg_id, &tx).await;
+                    let send = IncomingSend {
+                        bodies,
+                        client_msg_id,
+                        notify,
+                        unsends,
+                    };
+                    handle_send(&state, &me, &room_id, send, &tx).await;
                 }
                 Ok(RoomClientFrame::CreateRoom {
                     name,
@@ -763,7 +774,8 @@ async fn notify_call(
             token: t.apns_token.clone(),
             environment: t.environment.clone(),
             room_id: room_id.to_string(),
-            badge: 0,
+            alert: PushAlert::Message,
+            badge: None,
             push_type: crate::push::PushKind::Voip,
             call_id: Some(call_id.to_string()),
             video,
@@ -1100,6 +1112,19 @@ async fn handle_subscribe(
         Ok(None) => {}
         Err(e) => warn!("read marker: newest_read_incoming_ts failed: {e}"),
     }
+
+    // Last, once everything it counts has been queued. Sent even at 0: this
+    // phone may have missed hearing that another one read everything.
+    send_unread(state, me_in_room(me, room_id), None).await;
+}
+
+/// Me, as someone to tell about my own unread count in `room_id`.
+fn me_in_room(me: &AccountRecord, room_id: &str) -> Target {
+    Target {
+        account_id: me.id,
+        username: me.username.clone(),
+        room_id: room_id.to_string(),
+    }
 }
 
 async fn handle_mark_read(
@@ -1136,10 +1161,14 @@ async fn handle_mark_read(
             return;
         }
     };
+    let lowered_count = flipped.iter().any(|row| row.counts);
     // Group the just-read ids by sender, then relay one Read frame per sender.
     let mut by_sender: HashMap<i64, Vec<String>> = HashMap::new();
-    for (id, from_account_id) in flipped {
-        by_sender.entry(from_account_id).or_default().push(id);
+    for row in flipped {
+        by_sender
+            .entry(row.from_account_id)
+            .or_default()
+            .push(row.id);
     }
     for (from_account_id, message_ids) in by_sender {
         let sender = match lookup_full_account_by_id(store, from_account_id).await {
@@ -1152,6 +1181,16 @@ async fn handle_mark_read(
             reader: me.username.clone(),
         };
         state.routing.deliver(&sender, frame).await;
+    }
+    // Answer even when nothing flipped: the app repeats a read until it hears
+    // back, and the first answer may have been lost with its connection.
+    let read_up_to = Some(up_to_message_id.to_string());
+    send_unread(state, me_in_room(me, room_id), read_up_to).await;
+    // For my phones that aren't connected, and for this one if the message's own
+    // push lands after the read. Only when something changed: a repeated read
+    // mustn't keep pushing.
+    if lowered_count {
+        spawn_push(state, me.id, room_id, PushReason::CountLowered);
     }
 }
 
@@ -1353,14 +1392,27 @@ async fn announce_presence_on_disconnect(state: &AppState, me: &AccountRecord) {
     }
 }
 
+/// What a `Send` frame carries besides its room.
+struct IncomingSend {
+    bodies: HashMap<String, String>,
+    client_msg_id: Uuid,
+    notify: SendNotify,
+    unsends: Option<String>,
+}
+
 async fn handle_send(
     state: &AppState,
     me: &AccountRecord,
     room_id: &str,
-    bodies: HashMap<String, String>,
-    client_msg_id: Uuid,
+    send: IncomingSend,
     tx: &mpsc::UnboundedSender<RoomServerFrame>,
 ) {
+    let IncomingSend {
+        bodies,
+        client_msg_id,
+        notify,
+        unsends,
+    } = send;
     let refuse = |code: &str, message: &str| send_refusal(tx, code, message, client_msg_id);
     let store = match state.store.as_ref() {
         Some(s) => s,
@@ -1420,6 +1472,7 @@ async fn handle_send(
 
     let id = Ulid::new().to_string();
     let ts = Utc::now();
+    let counts = notify == SendNotify::Message;
     let mut rows = Vec::with_capacity(members.len() + 1);
     for m in &members {
         // Skip self here; the self-copy (if any) is stored separately below so
@@ -1439,6 +1492,7 @@ async fn handle_send(
             body: body.clone(),
             ts,
             read: false,
+            counts,
         });
     }
     if has_self_copy {
@@ -1451,14 +1505,28 @@ async fn handle_send(
                 body: body.clone(),
                 ts,
                 read: false,
+                counts,
             });
         }
     }
-    if let Err(e) = store.insert_many(&rows).await {
-        error!("store.insert_many failed: {e}");
-        refuse("Internal", "");
-        return;
-    }
+    let unsend = unsends.as_deref().map(|message_id| Unsend {
+        room_id,
+        sender_account_id: me.id,
+        message_id,
+    });
+    let unsent = match store.insert_many(&rows, unsend).await {
+        Ok(stopped_counting) => stopped_counting,
+        Err(e) => {
+            error!("store.insert_many failed: {e}");
+            refuse("Internal", "");
+            return;
+        }
+    };
+    let push = match notify {
+        SendNotify::Message => Some(PushReason::Message(id.clone())),
+        SendNotify::Reaction => Some(PushReason::Reaction(id.clone())),
+        SendNotify::Silent => unsent.then_some(PushReason::CountLowered),
+    };
     for m in &members {
         if m.account_id == me.id {
             continue;
@@ -1478,19 +1546,20 @@ async fn handle_send(
             client_msg_id: None,
         };
         state.routing.deliver(&m.username, frame).await;
-        // Always notify the recipient's registered devices. The app itself
-        // suppresses the banner when it's in the foreground (UNUserNotification
-        // willPresent → []), so a backgrounded or quit app gets a banner while an
-        // actively-open one stays silent. Gating on "no live WS session" missed
-        // the backgrounded case — iOS keeps the socket alive briefly, so the
-        // server saw a live session and skipped the push. Spawned so the APNs
-        // round-trip never blocks the sender's ack.
-        if let (Some(sender), Some(store)) = (state.push.clone(), state.store.clone()) {
-            let recipient_id = m.account_id;
-            let room = room_id.to_string();
-            tokio::spawn(async move {
-                notify_recipient(&sender, &store, recipient_id, &room).await;
-            });
+        if counts || unsent {
+            let recipient = Target {
+                account_id: m.account_id,
+                username: m.username.clone(),
+                room_id: room_id.to_string(),
+            };
+            // Not awaited: nothing is written to this socket until we return, the
+            // sender's echo included, and the app sends again what it never
+            // heard back about.
+            let state = state.clone();
+            tokio::spawn(async move { send_unread(&state, recipient, None).await });
+        }
+        if let Some(reason) = push.clone() {
+            spawn_push(state, m.account_id, room_id, reason);
         }
     }
     // Echo the self-copy live to every open session for the sender, carrying
@@ -1855,8 +1924,9 @@ async fn handle_rename_room(
 /// Delete a channel for both partners. Only a member may, and never the
 /// partner chat (the unnamed room): a hidden button isn't enforcement, the
 /// partner can craft this frame. Every member gets `RoomDeleted` after the
-/// commit, the deleter included (it's their confirmation). No push: an
-/// offline partner learns from the next `Rooms` list. Every error carries
+/// commit, the deleter included (it's their confirmation). No push says so (an
+/// offline partner learns from the next `Rooms` list), but anyone who had unread
+/// messages there gets the lower badge. Every error carries
 /// `room_id` so the deleter's sheet can match it.
 async fn handle_delete_room(
     state: &AppState,
@@ -1909,8 +1979,8 @@ async fn handle_delete_room(
             return;
         }
     };
-    match delete_room_unless_last(store.pool(), room_id, me.id).await {
-        Ok(DeleteRoomOutcome::Deleted) => {}
+    let had_unread = match delete_room_unless_last(store.pool(), room_id, me.id).await {
+        Ok(DeleteRoomOutcome::Deleted { had_unread }) => had_unread,
         Ok(DeleteRoomOutcome::LastRoom) => {
             send_room_error(tx, error_codes::LAST_ROOM, room_id);
             return;
@@ -1924,13 +1994,18 @@ async fn handle_delete_room(
             send_room_error(tx, error_codes::INTERNAL, room_id);
             return;
         }
-    }
+    };
     let frame = RoomServerFrame::RoomDeleted {
         room_id: room_id.to_string(),
         deleted_by: me.username.clone(),
     };
     for m in &members {
         state.routing.deliver(&m.username, frame.clone()).await;
+        // Its unread messages are gone with it. No `Unread` frame: there's no
+        // room left to have a count.
+        if had_unread.contains(&m.account_id) {
+            spawn_push(state, m.account_id, room_id, PushReason::CountLowered);
+        }
     }
 }
 
@@ -1971,53 +2046,6 @@ async fn handle_leave_room(
             continue;
         }
         state.routing.deliver(&m.username, frame.clone()).await;
-    }
-}
-
-/// Fan a single content-free push out to every registered device of an offline
-/// recipient, deleting any token APNs reports as permanently dead.
-async fn notify_recipient(
-    sender: &Arc<dyn PushSender>,
-    store: &Store,
-    recipient_account_id: i64,
-    room_id: &str,
-) {
-    let tokens = match tokens_for_account(store.pool(), recipient_account_id).await {
-        Ok(t) => t,
-        Err(e) => {
-            warn!("push: tokens_for_account failed: {e}");
-            return;
-        }
-    };
-    // Total unread → the app-icon badge. Best-effort: a count error shouldn't
-    // block the notification, so fall back to 0.
-    let badge = store
-        .unread_count(recipient_account_id)
-        .await
-        .unwrap_or(0)
-        .max(0) as u32;
-    for t in tokens {
-        let msg = PushMessage {
-            token: t.apns_token.clone(),
-            environment: t.environment.clone(),
-            room_id: room_id.to_string(),
-            badge,
-            push_type: crate::push::PushKind::Alert,
-            call_id: None,
-            video: false,
-        };
-        let outcome = sender.send(&msg).await;
-        tracing::debug!(
-            "push: sent account={recipient_account_id} env={} badge={badge} outcome={outcome:?}",
-            t.environment
-        );
-        if let SendOutcome::DropToken = outcome {
-            if let Err(e) =
-                delete_token_value(store.pool(), recipient_account_id, &t.apns_token).await
-            {
-                warn!("push: delete_token_value failed: {e}");
-            }
-        }
     }
 }
 

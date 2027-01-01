@@ -15,10 +15,13 @@ import 'package:littlelove/inbox/inbox_state.dart';
 import 'package:littlelove/inbox/room.dart';
 import 'package:littlelove/inbox/room_deletion_events.dart';
 import 'package:littlelove/pairing/pairing_transport.dart';
+import 'package:littlelove/push/push_registration.dart';
 import 'package:littlelove/screens/inbox/home_screen.dart';
 import 'package:littlelove/wire/frames.dart';
 import 'package:littlelove/wire/live_connection.dart';
 import 'package:littlelove/wire/message.dart';
+
+import '../../support/fake_push.dart';
 
 /// A pairing transport whose calls never resolve — enough for the empty-state
 /// (PairingScreen) to mount and show its spinner without a real socket.
@@ -70,7 +73,7 @@ Widget _app(ProviderContainer c, LocalAccount acct) =>
 /// A session for [HomeScreen]. [synced] stands in for the router having
 /// delivered the room list and loaded each room's history (most tests set
 /// rooms directly, without a router).
-ProviderContainer _container({bool synced = true}) {
+ProviderContainer _container({bool synced = true, FakePushService? push}) {
   final c = ProviderContainer(
     overrides: [
       // The router/drain watch the live connection; keep it perpetually
@@ -79,6 +82,7 @@ ProviderContainer _container({bool synced = true}) {
         (_) => Completer<LiveConnection>().future,
       ),
       accountProvider.overrideWith((_) async => _acct()),
+      if (push != null) pushServiceProvider.overrideWithValue(push),
       // PairingScreen (the empty state) reads this in initState; the live
       // connection is held pending so the real provider would throw.
       pairingTransportProvider.overrideWithValue(_PendingTransport()),
@@ -510,6 +514,56 @@ void main() {
     expect(find.byType(ConversationPage), findsOneWidget);
     // The command signal is consumed, not left latched.
     expect(c.read(requestedRoomProvider), isNull);
+  });
+
+  testWidgets('a tapped notification for a chat that is not listed yet opens '
+      'it as soon as it is', (tester) async {
+    final push = FakePushService();
+    final c = _container(push: push);
+    Room channel(String id) => Room(
+      roomId: id,
+      name: id,
+      members: _partnerRoom(id).members,
+      createdAt: DateTime.utc(2026, 6, 11),
+    );
+    final rooms = [_partnerRoom('room1'), channel('room2')];
+    c.read(inboxStateProvider.notifier).setRooms(rooms);
+    await tester.pumpWidget(_app(c, _acct()));
+    await tester.pumpAndSettle();
+
+    push.tap!('room3');
+    await tester.pumpAndSettle();
+    expect(find.byType(ConversationPage), findsNothing);
+
+    c.read(inboxStateProvider.notifier).setRooms([...rooms, channel('room3')]);
+    await tester.pumpAndSettle();
+    expect(c.read(activeRoomProvider), 'room3');
+  });
+
+  testWidgets('going back to a chat underneath makes it the open one again', (
+    tester,
+  ) async {
+    final c = _container();
+    c.read(inboxStateProvider.notifier).setRooms([
+      _partnerRoom('room1'),
+      Room(
+        roomId: 'room2',
+        name: 'Travel',
+        members: _partnerRoom('room2').members,
+        createdAt: DateTime.utc(2026, 6, 11),
+      ),
+    ]);
+    await tester.pumpWidget(_app(c, _acct()));
+    await tester.pump();
+    for (final room in ['room1', 'room2']) {
+      c.read(requestedRoomProvider.notifier).state = room;
+      await tester.pumpAndSettle();
+    }
+    expect(c.read(activeRoomProvider), 'room2');
+
+    tester.state<NavigatorState>(find.byType(Navigator).first).pop();
+    await tester.pumpAndSettle();
+    expect(c.read(activeRoomProvider), 'room1');
   });
 
   testWidgets('a lone solo invite room does NOT auto-open (no dump)', (

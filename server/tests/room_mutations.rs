@@ -77,7 +77,7 @@ async fn delete_room_unless_last_refuses_the_last_room_and_misses_a_missing_one(
     let pool = store.pool();
     assert_eq!(
         delete_room_unless_last(pool, &a, court).await.unwrap(),
-        DeleteRoomOutcome::Deleted
+        DeleteRoomOutcome::Deleted { had_unread: vec![] }
     );
     assert_eq!(
         delete_room_unless_last(pool, &b, kait).await.unwrap(),
@@ -117,7 +117,7 @@ async fn parallel_deletes_of_the_last_two_rooms_leave_one() {
         let outcomes: Vec<_> = results.into_iter().map(|r| r.unwrap().unwrap()).collect();
         let deleted = outcomes
             .iter()
-            .filter(|o| **o == DeleteRoomOutcome::Deleted)
+            .filter(|o| matches!(o, DeleteRoomOutcome::Deleted { .. }))
             .count();
         assert_eq!(deleted, 1, "{outcomes:?}");
         let (rooms,): (i64,) =
@@ -169,8 +169,48 @@ async fn delete_room_unless_last_does_not_wait_on_a_message_insert() {
     .await
     .expect("delete waited on the open message insert")
     .unwrap();
-    assert_eq!(outcome, DeleteRoomOutcome::Deleted);
+    assert_eq!(outcome, DeleteRoomOutcome::Deleted { had_unread: vec![] });
     sending.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn delete_room_unless_last_reports_who_had_unread_even_for_a_message_landing_meanwhile() {
+    let store = common::fresh_store().await;
+    let (court, kait) = common::seed_two_humans(&store).await;
+    create_room_with_members(store.pool(), court, Some(kait), "Keep".into())
+        .await
+        .unwrap();
+    let doomed = create_room_with_members(store.pool(), court, Some(kait), "Doomed".into())
+        .await
+        .unwrap();
+
+    // Sent, but not committed when the delete starts.
+    let mut sending = store.pool().begin().await.unwrap();
+    for recipient in [kait, court] {
+        sqlx::query(
+            "INSERT INTO messages (id, room_id, from_account_id, recipient_account_id, body, ts)
+             VALUES ('01MSG', $1, $2, $3, 'ciphertext', now())",
+        )
+        .bind(&doomed)
+        .bind(court)
+        .bind(recipient)
+        .execute(&mut *sending)
+        .await
+        .unwrap();
+    }
+    let (pool, room) = (store.pool().clone(), doomed.clone());
+    let delete = tokio::spawn(async move { delete_room_unless_last(&pool, &room, court).await });
+    common::wait_until_a_query_is_blocked(&store).await;
+    sending.commit().await.unwrap();
+
+    // Kaitlyn, and not court: your own copy is never unread.
+    assert_eq!(
+        delete.await.unwrap().unwrap(),
+        DeleteRoomOutcome::Deleted {
+            had_unread: vec![kait]
+        }
+    );
 }
 
 #[tokio::test]

@@ -21,11 +21,19 @@ import 'package:littlelove/identity/account_local.dart';
 import 'package:littlelove/identity/keystore.dart';
 import 'package:littlelove/identity/providers.dart';
 import 'package:littlelove/identity/sign_out.dart';
+import 'package:littlelove/inbox/read_report.dart';
 import 'package:littlelove/inbox/read_state_store.dart';
+import 'package:littlelove/inbox/server_unread.dart';
 import 'package:littlelove/outbox/outbox_store.dart';
+import 'package:littlelove/push/push_bootstrap.dart';
+import 'package:littlelove/push/push_registration.dart';
+import 'package:littlelove/wire/frames.dart';
+import 'package:littlelove/wire/live_connection.dart';
 import 'package:littlelove/pairing/deep_link.dart';
 import 'package:littlelove/wire/message.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../support/fake_push.dart';
 
 /// Pure-async stores (no `dart:io`): real file I/O never completes inside the
 /// `testWidgets` fake-async zone, which would hang `signOut`'s awaits. These
@@ -37,6 +45,18 @@ class _NoopAccountStore extends AccountLocalStore {
   Future<LocalAccount?> load() async => null;
   @override
   Future<void> delete() async {}
+}
+
+/// An account file that can't be deleted.
+class _StuckAccountStore extends _NoopAccountStore {
+  @override
+  Future<void> delete() async => throw const FileSystemException('stuck');
+}
+
+class _StuckKeystore extends InMemoryKeystore {
+  @override
+  Future<void> delete(String key) async =>
+      throw const FileSystemException('stuck');
 }
 
 class _NoopReadStateStore extends ReadStateStore {
@@ -64,6 +84,8 @@ class _GatedOutbox implements OutboxStore {
     required String roomId,
     required Map<String, String> bodies,
     DateTime? createdAt,
+    SendNotify? notify,
+    String? unsends,
   }) async {}
 
   @override
@@ -88,6 +110,13 @@ class _GatedOutbox implements OutboxStore {
 /// or a new account on this device could read the previous user's decrypted
 /// messages.
 class _FakeMessageDb implements MessageDb {
+  @override
+  Future<Map<String, String>> pendingReads() async => const {};
+  @override
+  Future<void> savePendingRead(String roomId, String upTo) async {}
+  @override
+  Future<void> removePendingRead(String roomId, String upTo) async {}
+
   @override
   Future<List<MediaUpload>> uploads() async => const [];
   @override
@@ -191,10 +220,12 @@ void main() {
     MessageDb messageDb, {
     bool realMediaWipe = false,
     bool rebuildReadStateStore = false,
+    bool realPush = false,
   }) => [
     // Real file I/O never completes in the testWidgets fake-async zone.
     if (!realMediaWipe)
       attachmentCacheWipeProvider.overrideWithValue(() async {}),
+    if (!realPush) pushUnregisterProvider.overrideWithValue(() async {}),
     keystoreProvider.overrideWithValue(InMemoryKeystore()),
     accountLocalStoreProvider.overrideWithValue(_NoopAccountStore()),
     if (rebuildReadStateStore)
@@ -241,6 +272,123 @@ void main() {
     await t.pumpAndSettle();
 
     expect(messageDb.cleared, isTrue);
+  });
+
+  testWidgets('signOut stops notifications before anything is wiped, and only '
+      'the next account starts them again', (t) async {
+    LocalAccount account(String username) => LocalAccount(
+      username: username,
+      ed25519PubBase64: '',
+      x25519PubBase64: '',
+      createdAt: DateTime.utc(2026),
+    );
+    LocalAccount? signedIn = account('court');
+    final push = FakePushService();
+    final outbox = _GatedOutbox(Future<void>.value());
+    final ref = await _mountRef(t, [
+      ...baseOverrides(outbox, _FakeMessageDb(), realPush: true),
+      accountProvider.overrideWith((_) async => signedIn),
+      pushServiceProvider.overrideWithValue(push),
+      deviceIdStoreProvider.overrideWithValue(MemoryDeviceIds()),
+      liveConnectionProvider.overrideWith(
+        (_) => Completer<LiveConnection>().future,
+      ),
+    ]);
+    // The home screen is still up, and watching, all through a sign-out.
+    final sub = ProviderScope.containerOf(
+      t.element(find.byType(SizedBox)),
+    ).listen(pushBootstrapProvider, (_, _) {});
+    addTearDown(sub.close);
+    await t.pumpAndSettle();
+    expect(push.calls, ['requestPermission']);
+
+    push.onUnregister = () => expect(outbox.cleared, isFalse);
+    signedIn = null;
+    await signOut(ref);
+    await t.pumpAndSettle();
+    expect(push.calls, ['requestPermission', 'unregister']);
+
+    signedIn = account('kaitlyn');
+    ref.invalidate(accountProvider);
+    await t.pumpAndSettle();
+    expect(push.calls, [
+      'requestPermission',
+      'unregister',
+      'requestPermission',
+    ]);
+  });
+
+  /// Sign out with one step failing, and return what iOS was asked to do.
+  Future<List<String>> failedSignOut(WidgetTester t, Override failing) async {
+    final push = FakePushService();
+    final ref = await _mountRef(t, [
+      ...baseOverrides(
+        _GatedOutbox(Future<void>.value()),
+        _FakeMessageDb(),
+        realPush: true,
+      ),
+      failing,
+      accountProvider.overrideWith(
+        (_) async => LocalAccount(
+          username: 'court',
+          ed25519PubBase64: '',
+          x25519PubBase64: '',
+          createdAt: DateTime.utc(2026),
+        ),
+      ),
+      pushServiceProvider.overrideWithValue(push),
+      deviceIdStoreProvider.overrideWithValue(MemoryDeviceIds()),
+      liveConnectionProvider.overrideWith(
+        (_) => Completer<LiveConnection>().future,
+      ),
+    ]);
+    final sub = ProviderScope.containerOf(
+      t.element(find.byType(SizedBox)),
+    ).listen(pushBootstrapProvider, (_, _) {});
+    addTearDown(sub.close);
+    await t.pumpAndSettle();
+
+    await expectLater(signOut(ref), throwsA(isA<FileSystemException>()));
+    await t.pumpAndSettle();
+    return push.calls;
+  }
+
+  testWidgets('a sign-out that fails with the account intact leaves '
+      'notifications working', (t) async {
+    final calls = await failedSignOut(
+      t,
+      keystoreProvider.overrideWithValue(_StuckKeystore()),
+    );
+    expect(calls, ['requestPermission', 'unregister', 'requestPermission']);
+  });
+
+  testWidgets('a sign-out that fails once the key is gone never registers the '
+      'phone again', (t) async {
+    final calls = await failedSignOut(
+      t,
+      accountLocalStoreProvider.overrideWithValue(_StuckAccountStore()),
+    );
+    expect(calls, ['requestPermission', 'unregister']);
+  });
+
+  testWidgets('signOut drops the unread counts and the reads on their way', (
+    t,
+  ) async {
+    final ref = await _mountRef(
+      t,
+      baseOverrides(_GatedOutbox(Future<void>.value()), _FakeMessageDb()),
+    );
+    ref.read(serverUnreadProvider.notifier).set('room1', 3);
+    ref.read(readReportProvider.notifier)
+      ..received('room1', '01JA')
+      ..report('room1');
+    expect(ref.read(freshUnreadProvider), isNotEmpty);
+
+    await signOut(ref);
+    await t.pumpAndSettle();
+    expect(ref.read(serverUnreadProvider), isEmpty);
+    expect(ref.read(freshUnreadProvider), isEmpty);
+    expect(ref.read(readReportProvider), isEmpty);
   });
 
   testWidgets('signOut gives the next account a fresh read-state store', (

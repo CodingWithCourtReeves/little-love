@@ -124,11 +124,7 @@ class ChannelUpdateSender {
         clientMsgId: clientMsgId,
       );
       final store = await _ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
+      await store.enqueueFrame(frame);
     } catch (e, st) {
       msgs.remove(clientMsgId);
       reportFault(e, st, context: 'channel_update_send');

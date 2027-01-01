@@ -362,9 +362,13 @@ pub struct LeaveOutcome {
 }
 
 /// What [`delete_room_unless_last`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteRoomOutcome {
-    Deleted,
+    Deleted {
+        /// The accounts that had unread messages there: their badge just went
+        /// down.
+        had_unread: Vec<i64>,
+    },
     /// `room_id` is the last room `account_id` is in, so it stays.
     LastRoom,
     /// No such room.
@@ -414,13 +418,31 @@ pub async fn delete_room_unless_last(
             DeleteRoomOutcome::NotFound
         });
     }
+    // The same lock the delete takes, taken early: it waits for a message being
+    // stored right now and keeps new ones out, so the next query sees them all.
+    sqlx::query("SELECT 1 FROM rooms WHERE id = $1 FOR UPDATE")
+        .bind(room_id)
+        .execute(&mut *tx)
+        .await?;
+    let had_unread: Vec<(i64,)> = sqlx::query_as(
+        "SELECT DISTINCT recipient_account_id FROM messages
+         WHERE room_id = $1
+           AND from_account_id <> recipient_account_id
+           AND read_at IS NULL
+           AND counts",
+    )
+    .bind(room_id)
+    .fetch_all(&mut *tx)
+    .await?;
     let res = sqlx::query("DELETE FROM rooms WHERE id = $1")
         .bind(room_id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
     Ok(if res.rows_affected() > 0 {
-        DeleteRoomOutcome::Deleted
+        DeleteRoomOutcome::Deleted {
+            had_unread: had_unread.into_iter().map(|(id,)| id).collect(),
+        }
     } else {
         DeleteRoomOutcome::NotFound
     })

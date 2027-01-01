@@ -19,6 +19,8 @@ class OutboxRow {
     required this.createdAt,
     required this.attempts,
     required this.lastError,
+    this.notify,
+    this.unsends,
   });
 
   final String clientMsgId;
@@ -27,6 +29,19 @@ class OutboxRow {
   final DateTime createdAt;
   final int attempts;
   final String? lastError;
+
+  /// See [SendFrame.notify] and [SendFrame.unsends]. Null [notify] means the
+  /// send was queued by a build that didn't label them.
+  final SendNotify? notify;
+  final String? unsends;
+
+  SendFrame toFrame() => SendFrame(
+    roomId: roomId,
+    bodies: bodies,
+    clientMsgId: clientMsgId,
+    notify: notify,
+    unsends: unsends,
+  );
 
   /// Marks a [lastError] that is the server's refusal, not a lost connection.
   static const refusedPrefix = 'refused:';
@@ -58,6 +73,8 @@ abstract class OutboxStore {
     required String roomId,
     required Map<String, String> bodies,
     DateTime? createdAt,
+    SendNotify? notify,
+    String? unsends,
   });
 
   Future<List<OutboxRow>> pending();
@@ -78,6 +95,19 @@ abstract class OutboxStore {
   Future<void> clear();
 }
 
+/// The way the app queues a send: takes the whole frame, so its label can't be
+/// left behind.
+extension EnqueueFrame on OutboxStore {
+  Future<void> enqueueFrame(SendFrame frame, {DateTime? createdAt}) => enqueue(
+    clientMsgId: frame.clientMsgId,
+    roomId: frame.roomId,
+    bodies: frame.bodies,
+    createdAt: createdAt,
+    notify: frame.notify,
+    unsends: frame.unsends,
+  );
+}
+
 class SqliteOutboxStore implements OutboxStore {
   SqliteOutboxStore._(this._db);
 
@@ -87,8 +117,31 @@ class SqliteOutboxStore implements OutboxStore {
     final dir = await getApplicationSupportDirectory();
     await dir.create(recursive: true);
     final path = p.join(dir.path, 'outbox.db');
-    final db = await openDatabase(path, version: 1, onCreate: onCreate);
+    final db = await openDatabase(
+      path,
+      version: schemaVersion,
+      onCreate: onCreate,
+      onUpgrade: onUpgrade,
+    );
     return SqliteOutboxStore._(db);
+  }
+
+  static const schemaVersion = 2;
+
+  static Future<void> onUpgrade(Database db, int oldV, int newV) async {
+    if (oldV < 2) {
+      // Guarded: going back to an older build only rewinds user_version and
+      // leaves the columns behind, and SQLite has no ADD COLUMN IF NOT EXISTS.
+      // Without this the outbox would never open again, and nothing would send.
+      final have = (await db.rawQuery(
+        'PRAGMA table_info(outbox)',
+      )).map((c) => c['name']).toSet();
+      for (final col in const ['notify', 'unsends']) {
+        if (!have.contains(col)) {
+          await db.execute('ALTER TABLE outbox ADD COLUMN $col TEXT');
+        }
+      }
+    }
   }
 
   static Future<void> onCreate(Database db, int version) async {
@@ -99,7 +152,9 @@ class SqliteOutboxStore implements OutboxStore {
         bodies_json   TEXT NOT NULL,
         created_at    INTEGER NOT NULL,
         attempts      INTEGER NOT NULL DEFAULT 0,
-        last_error    TEXT
+        last_error    TEXT,
+        notify        TEXT,
+        unsends       TEXT
       )
     ''');
     await db.execute(
@@ -115,6 +170,8 @@ class SqliteOutboxStore implements OutboxStore {
     required String roomId,
     required Map<String, String> bodies,
     DateTime? createdAt,
+    SendNotify? notify,
+    String? unsends,
   }) async {
     final ts = (createdAt ?? DateTime.now().toUtc()).millisecondsSinceEpoch;
     await _db.insert('outbox', {
@@ -124,6 +181,8 @@ class SqliteOutboxStore implements OutboxStore {
       'created_at': ts,
       'attempts': 0,
       'last_error': null,
+      'notify': notify?.name,
+      'unsends': unsends,
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
 
@@ -193,6 +252,8 @@ class SqliteOutboxStore implements OutboxStore {
     ),
     attempts: r['attempts'] as int,
     lastError: r['last_error'] as String?,
+    notify: SendNotify.values.asNameMap()[r['notify']],
+    unsends: r['unsends'] as String?,
   );
 }
 

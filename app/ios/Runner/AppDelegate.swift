@@ -36,6 +36,8 @@ import flutter_callkit_incoming
   /// PushKit registry for VoIP (call) wakes — distinct from the alert APNs
   /// registration above. Retained for the app's lifetime.
   private var voipRegistry: PKPushRegistry?
+  /// Set by `unregister` and cleared when an account asks for notifications.
+  private static let signedOutKey = "push_signed_out"
   /// In-room message chime channel + its lazily-resolved system-sound ids. We
   /// play iOS's own built-in Messages tones (SentMessage / ReceivedMessage)
   /// straight from the OS — never bundling Apple's audio — via
@@ -54,7 +56,10 @@ import flutter_callkit_incoming
     // Dart (which registers it server-side as a `voip`-kind token).
     let registry = PKPushRegistry(queue: .main)
     registry.delegate = self
-    registry.desiredPushTypes = [.voIP]
+    // Not after a sign-out: iOS could bring back the token the old account's
+    // calls were sent to.
+    registry.desiredPushTypes =
+      UserDefaults.standard.bool(forKey: Self.signedOutKey) ? [] : [.voIP]
     self.voipRegistry = registry
 
     // Hand WebRTC's audio session to CallKit: WebRTC must NOT auto-activate the
@@ -224,6 +229,8 @@ import flutter_callkit_incoming
       guard let self = self else { return }
       switch call.method {
       case "requestPermission":
+        UserDefaults.standard.set(false, forKey: Self.signedOutKey)
+        self.voipRegistry?.desiredPushTypes = [.voIP]
         self.requestPermission(result)
       case "takePendingLaunchRoom":
         let room = self.pendingLaunchRoomId
@@ -288,12 +295,45 @@ import flutter_callkit_incoming
           } else {
             UIApplication.shared.applicationIconBadgeNumber = n
           }
-          // setBadgeCount(0) drops the icon badge but leaves delivered banners in
-          // Notification Center, and those re-assert a badge on the next glance.
-          // When clearing, sweep them too so "I've read everything" really sticks.
-          if n == 0 {
-            center.removeAllDeliveredNotifications()
+        }
+        result(nil)
+      case "clearRoom":
+        if let roomId = call.arguments as? String {
+          Self.clearNotifications { request in
+            request.content.userInfo["room_id"] as? String == roomId
           }
+        }
+        result(nil)
+      case "keepOnlyUnread":
+        if let args = call.arguments as? [String: [String]],
+          let unread = args["unread"], let rooms = args["rooms"]
+        {
+          Self.clearNotifications { request in
+            guard let roomId = request.content.userInfo["room_id"] as? String else {
+              return false
+            }
+            if !rooms.contains(roomId) { return true }
+            // iOS uses the push's collapse id as the identifier
+            // (`collapse_id` in the server's push.rs).
+            let isReaction = request.identifier == "\(roomId):reaction"
+            return !isReaction && !unread.contains(roomId)
+          }
+        }
+        result(nil)
+      case "unregister":
+        UserDefaults.standard.set(true, forKey: Self.signedOutKey)
+        UIApplication.shared.unregisterForRemoteNotifications()
+        self.voipRegistry?.desiredPushTypes = []
+        // The plugin saves the call token, and Dart reads it from there.
+        SwiftFlutterCallkitIncomingPlugin.sharedInstance?.setDevicePushTokenVoIP("")
+        UserDefaults(suiteName: "group.dev.littlelove.littlelove")?
+          .removeObject(forKey: "partner_name")
+        let center = UNUserNotificationCenter.current()
+        center.removeAllDeliveredNotifications()
+        if #available(iOS 16.0, *) {
+          center.setBadgeCount(0)
+        } else {
+          UIApplication.shared.applicationIconBadgeNumber = 0
         }
         result(nil)
       default:
@@ -450,6 +490,19 @@ import flutter_callkit_incoming
 
   @objc private func onCaptureChanged() {
     callPrivacyChannel?.invokeMethod("localRecording", arguments: UIScreen.main.isCaptured)
+  }
+
+  /// Remove the delivered notifications that `isDone` picks.
+  private static func clearNotifications(
+    where isDone: @escaping (UNNotificationRequest) -> Bool
+  ) {
+    let center = UNUserNotificationCenter.current()
+    center.getDeliveredNotifications { delivered in
+      let ids = delivered.map(\.request)
+        .filter(isDone)
+        .map(\.identifier)
+      if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+    }
   }
 
   private func requestPermission(_ result: @escaping FlutterResult) {

@@ -105,6 +105,19 @@ void main() {
     expect(container.read(messageStoreProvider('roomA')).length, 1);
   });
 
+  test('reconcile drops the sending copy when a replay brought the message '
+      'first', () {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final store = container.read(messageStoreProvider('roomA').notifier);
+    store.add(_msg('uuid-echo', 'first'));
+    store.add(_msg('ULID-real', 'first'));
+    store.reconcile('uuid-echo', _msg('ULID-real', 'first'));
+    final out = container.read(messageStoreProvider('roomA')).single;
+    expect(out.id, 'ULID-real');
+    expect(out.clientMsgId, 'uuid-echo');
+  });
+
   test('reconcile falls back to append when no echo exists', () {
     final container = ProviderContainer();
     addTearDown(container.dispose);

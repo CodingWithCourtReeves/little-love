@@ -91,6 +91,7 @@ class LivePairingTransport implements PairingTransport {
           MessageFrame() ||
           ReadFrame() ||
           ReadMarkerFrame() ||
+          UnreadFrame() ||
           TypingFrame() ||
           PresenceFrame() ||
           ProfileFrame() ||
