@@ -552,6 +552,36 @@ void main() {
     expect(Directory('${tmp.path}/attachments').existsSync(), isFalse);
   });
 
+  testWidgets('sign-out deletes my own profile photo', (t) async {
+    final tmp = Directory.systemTemp.createTempSync('signout_avatar');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final photo = File('${tmp.path}/avatar_1.jpg')..writeAsStringSync('me');
+    final ref = await _mountRef(t, [
+      ...baseOverrides(_GatedOutbox(Future<void>.value()), _FakeMessageDb()),
+      accountProvider.overrideWith(
+        (_) async => LocalAccount(
+          username: 'court',
+          ed25519PubBase64: '',
+          x25519PubBase64: '',
+          createdAt: DateTime.utc(2026),
+          avatarPath: photo.path,
+        ),
+      ),
+    ]);
+    await ref.read(accountProvider.future);
+
+    var done = false;
+    final out = signOut(ref).then((_) => done = true);
+    for (var i = 0; i < 200 && !done; i++) {
+      await t.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await t.pump();
+    }
+    await out;
+    expect(photo.existsSync(), isFalse);
+  });
+
   /// Sign out with a running message router; what happened, in order.
   Future<List<String>> routerLog(
     WidgetTester t, {

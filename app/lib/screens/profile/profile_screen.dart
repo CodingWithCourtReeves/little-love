@@ -178,7 +178,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               const Divider(height: 32),
               TextButton(
                 key: const Key('profile-sign-out'),
-                onPressed: _busy || _signingOut ? null : _confirmSignOut,
+                onPressed: _busy ? null : _confirmSignOut,
                 style: TextButton.styleFrom(foregroundColor: Colors.red),
                 child: const Align(
                   alignment: Alignment.centerLeft,
@@ -188,7 +188,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             ],
           ),
         ),
-        if (_busy)
+        // Also keeps every control here from being used: anything saved in the
+        // middle of a sign-out would bring the deleted account back.
+        if (_busy || _signingOut)
           const Positioned.fill(
             child: ColoredBox(
               color: Color(0x33000000),
@@ -200,6 +202,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   }
 
   Future<void> _saveDisplayName(LocalAccount account) async {
+    if (_signingOut) return;
     final text = _nameCtl.text.trim();
     // v1 can't clear an existing name to null (LocalAccount.copyWith coalesces);
     // an empty field is a no-op rather than a clear.
@@ -233,7 +236,8 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
       source: ImageSource.gallery,
       imageQuality: 100,
     );
-    if (picked == null) return;
+    // The sheet closes before the photo is ready, so a sign-out can start first.
+    if (picked == null || _signingOut || !mounted) return;
     setState(() => _busy = true);
     final LocalAccount updated;
     // Phase 1: the local update. This is what "update photo" means to the user;
@@ -346,7 +350,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
+    // Busy: a photo picked just before is still being saved.
+    if (confirmed != true || !mounted || _busy) return;
+    FocusScope.of(context).unfocus();
     final navigator = Navigator.of(context);
     setState(() => _signingOut = true);
     try {

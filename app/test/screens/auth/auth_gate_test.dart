@@ -234,14 +234,30 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(signOutBtn);
     await tester.pumpAndSettle();
+    // The spinner never settles.
+    Future<void> busy() => tester.pumpFrames(
+      tester.widget(find.byType(ProviderScope)),
+      const Duration(seconds: 1),
+    );
     await tester.tap(find.byKey(const Key('confirm-signout')));
-    await tester.pumpAndSettle();
+    await busy();
 
     // Until it's done there is no going back, where a chat could be opened and
     // left on screen for the next account.
     await tester.pageBack();
-    await tester.pumpAndSettle();
+    await busy();
     expect(find.text('Profile'), findsOneWidget);
+    // Nor saving anything: it would write the deleted account back.
+    final name = find.byKey(const Key('profile-display-name'));
+    await tester.ensureVisible(name);
+    await busy();
+    await tester.enterText(name, 'Court');
+    await tester.tap(
+      find.byKey(const Key('profile-save-name')),
+      warnIfMissed: false,
+    );
+    await tester.pump();
+    expect(store.value?.displayName, isNull);
     wiping.complete();
     await tester.pumpAndSettle();
 

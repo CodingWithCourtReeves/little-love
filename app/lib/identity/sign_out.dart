@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../app_lock/app_lock_settings.dart';
@@ -79,7 +81,8 @@ Future<void> _signOut(
   ProviderContainer container, {
   required void Function() onKeyGone,
 }) async {
-  final username = container.read(accountProvider).valueOrNull?.username;
+  final account = container.read(accountProvider).valueOrNull;
+  final username = account?.username;
 
   // While the connection is still up.
   await container.read(pushUnregisterProvider)();
@@ -123,6 +126,11 @@ Future<void> _signOut(
     await container.read(keystoreProvider).delete('llove.master.$username');
   }
   onKeyGone();
+  // My own profile photo, kept outside the media cache.
+  final avatarPath = account?.avatarPath;
+  if (avatarPath != null) {
+    await File(avatarPath).delete().then<void>((_) {}).catchError((_) {});
+  }
   await container.read(accountLocalStoreProvider).delete();
   // Best-effort: these are only times a chat was last read, and stopping here
   // would leave this account's state in memory for the next one.
