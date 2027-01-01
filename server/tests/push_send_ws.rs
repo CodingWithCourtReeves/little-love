@@ -12,13 +12,13 @@ use tokio::sync::{mpsc, oneshot};
 
 mod common;
 use common::{
-    build_app_with_push_retries, db_url, expect_message, expect_silence, expect_unread, mark_read,
-    next_frame, send_json, send_labelled, Couple, Ws,
+    app_state, expect_message, expect_silence, expect_unread, impatient_store, lock_messages,
+    mark_read, next_frame, router, send_json, send_labelled, Couple, Ws,
 };
 
+use littlelove_api::notify::Notify;
 use littlelove_api::push::{PushAlert, PushMessage, PushSender, SendOutcome};
 use littlelove_api::push_tokens::{tokens_for_account, upsert_token, KIND_ALERT};
-use littlelove_api::store::Store;
 
 /// Retry at once: what matters here is what a retry does, not how long it waits.
 const NO_WAIT: &[Duration] = &[Duration::ZERO; 3];
@@ -111,7 +111,11 @@ async fn couple_with_pushes(retry_delays: &'static [Duration]) -> (Couple, Pushe
     let pushes = Pushes::new();
     let fake = pushes.fake.clone();
     let c = Couple::with_app(|store| {
-        build_app_with_push_retries(Some(store), Some(fake), retry_delays)
+        router(app_state(
+            Some(store),
+            Some(fake),
+            Notify::new(NO_WAIT, retry_delays),
+        ))
     })
     .await;
     register(&c, c.kait_id, "kait-dev", "kaitTOKEN").await;
@@ -233,6 +237,7 @@ async fn unsending_a_read_message_pushes_nothing() {
     mark_read(&mut kaitlyn, &c.room_id, &id).await;
     expect_unread(&mut kaitlyn, &c.room_id, 0, Some(&id)).await;
     assert_eq!(next_frame(&mut court).await["kind"], "Read");
+    pushes.expect(PushAlert::BadgeOnly, 0).await; // The read.
 
     unsend(&mut court, &c, &id).await;
     pushes.expect_none().await;
@@ -254,55 +259,40 @@ async fn unsending_the_partners_message_pushes_nothing_to_anyone() {
 
 #[file_serial(db)]
 #[tokio::test]
-async fn a_later_count_waits_for_the_push_before_it() {
+async fn a_later_push_waits_for_the_one_before_it() {
     // Otherwise the first push's lower badge could land last and stay.
     let (c, mut pushes) = couple_with_pushes(NO_WAIT).await;
     let mut court = c.connect("court").await;
-    let mut kaitlyn = c.connect("kaitlyn").await;
     let release = pushes.then_held(SendOutcome::Delivered);
-    let first = send_message(&mut court, &c).await;
-    expect_message(&mut kaitlyn, &first).await;
-    expect_unread(&mut kaitlyn, &c.room_id, 1, None).await;
+    send_message(&mut court, &c).await;
     pushes.expect(PushAlert::Message, 1).await;
 
-    // Neither of them is held up: the message is stored, echoed and delivered.
-    // Only its count waits, in the frame and in the push.
-    let second = send_message(&mut court, &c).await;
-    expect_message(&mut kaitlyn, &second).await;
-    expect_silence(&mut kaitlyn).await;
+    send_message(&mut court, &c).await;
     pushes.expect_none().await;
     release.send(()).unwrap();
-    expect_unread(&mut kaitlyn, &c.room_id, 2, None).await;
     pushes.expect(PushAlert::Message, 2).await;
 }
 
 #[file_serial(db)]
 #[tokio::test]
-async fn an_unread_frame_waits_for_the_push_in_flight_and_holds_up_nothing_else() {
+async fn an_unread_frame_does_not_wait_for_a_push_in_flight() {
+    // APNs can take seconds to answer, or never. An open app still has to hear.
     let (c, mut pushes) = couple_with_pushes(NO_WAIT).await;
     let mut court = c.connect("court").await;
     let mut kaitlyn = c.connect("kaitlyn").await;
-    let release = pushes.then_held(SendOutcome::Delivered);
+    let _held = pushes.then_held(SendOutcome::Delivered);
     let id = send_message(&mut court, &c).await;
     expect_message(&mut kaitlyn, &id).await;
     expect_unread(&mut kaitlyn, &c.room_id, 1, None).await;
-    pushes.expect(PushAlert::Message, 1).await;
+    pushes.expect(PushAlert::Message, 1).await; // Now in flight.
 
-    // The read is saved and relayed at once; only the count waits, so the 0
-    // can't be overtaken by the 1 still on its way to APNs.
     mark_read(&mut kaitlyn, &c.room_id, &id).await;
-    assert_eq!(next_frame(&mut court).await["kind"], "Read");
-    expect_silence(&mut kaitlyn).await;
-    // Her connection still works meanwhile.
-    send_json(
-        &mut kaitlyn,
-        json!({ "kind": "LeaveRoom", "room_id": "nope" }),
-    )
-    .await;
-    assert_eq!(next_frame(&mut kaitlyn).await["code"], "UnknownRoom");
-
-    release.send(()).unwrap();
     expect_unread(&mut kaitlyn, &c.room_id, 0, Some(&id)).await;
+    assert_eq!(next_frame(&mut court).await["kind"], "Read");
+    let id = send_message(&mut court, &c).await;
+    expect_message(&mut kaitlyn, &id).await;
+    expect_unread(&mut kaitlyn, &c.room_id, 1, None).await;
+    pushes.expect_none().await;
 }
 
 #[file_serial(db)]
@@ -372,6 +362,8 @@ async fn a_retry_is_dropped_once_the_message_is_read() {
     // The relay means the read is saved.
     assert_eq!(next_frame(&mut court).await["kind"], "Read");
     release.send(()).unwrap();
+    // Only the read's own push: the badge goes back down.
+    pushes.expect(PushAlert::BadgeOnly, 0).await;
     pushes.expect_none().await;
 }
 
@@ -505,27 +497,21 @@ async fn a_phone_signed_into_another_account_gets_no_more_of_the_firsts_pushes()
     assert_eq!(pushes.next().await.token, "kaitTOKEN");
 }
 
-/// The couple on a server whose queries fail after 100 ms of waiting for a
-/// lock, so a test can make counting fail by locking `messages`.
+/// The couple on a server whose queries fail while `messages` is locked.
 async fn couple_that_can_fail_to_count() -> (Couple, Pushes) {
-    let url = format!("{}?options=-c%20lock_timeout%3D100ms", db_url());
-    let impatient = Store::connect(&url).await.unwrap();
+    let impatient = impatient_store().await;
     let pushes = Pushes::new();
     let fake = pushes.fake.clone();
-    let c = Couple::with_app(|_| build_app_with_push_retries(Some(impatient), Some(fake), NO_WAIT))
-        .await;
+    let c = Couple::with_app(|_| {
+        router(app_state(
+            Some(impatient),
+            Some(fake),
+            Notify::new(NO_WAIT, NO_WAIT),
+        ))
+    })
+    .await;
     register(&c, c.kait_id, "kait-dev", "kaitTOKEN").await;
     (c, pushes)
-}
-
-/// Make every read of `messages` fail until the transaction is dropped.
-async fn lock_messages(c: &Couple) -> sqlx::Transaction<'static, sqlx::Postgres> {
-    let mut tx = c.store.pool().begin().await.unwrap();
-    sqlx::query("LOCK TABLE messages IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    tx
 }
 
 #[file_serial(db)]
@@ -537,7 +523,7 @@ async fn a_push_goes_out_without_a_badge_when_counting_fails() {
     send_message(&mut court, &c).await;
     pushes.expect(PushAlert::Message, 1).await;
 
-    let lock = lock_messages(&c).await;
+    let lock = lock_messages(&c.store).await;
     release.send(()).unwrap();
     let got = pushes.next().await;
     assert_eq!((got.alert, got.badge), (PushAlert::Message, None));
@@ -556,8 +542,110 @@ async fn a_badge_only_push_waits_until_there_is_a_count_to_send() {
     pushes.expect(PushAlert::BadgeOnly, 0).await;
 
     // Every retry finds it can't count. An empty push would be pointless.
-    let lock = lock_messages(&c).await;
+    let lock = lock_messages(&c.store).await;
     release.send(()).unwrap();
     pushes.expect_none().await;
     lock.rollback().await.unwrap();
+}
+
+#[file_serial(db)]
+#[tokio::test]
+async fn reading_pushes_the_lower_badge_once() {
+    // For the reader's other phones, and for this one when the message's push
+    // lands after the read.
+    let (c, mut pushes) = couple_with_pushes(NO_WAIT).await;
+    let mut court = c.connect("court").await;
+    let first = send_message(&mut court, &c).await;
+    pushes.expect(PushAlert::Message, 1).await;
+    send_message(&mut court, &c).await;
+    pushes.expect(PushAlert::Message, 2).await;
+
+    let mut kaitlyn = c.connect("kaitlyn").await;
+    mark_read(&mut kaitlyn, &c.room_id, &first).await;
+    expect_unread(&mut kaitlyn, &c.room_id, 1, Some(&first)).await;
+    pushes.expect(PushAlert::BadgeOnly, 1).await;
+    // The app repeats a read until it's confirmed. That changes nothing.
+    mark_read(&mut kaitlyn, &c.room_id, &first).await;
+    expect_unread(&mut kaitlyn, &c.room_id, 1, Some(&first)).await;
+    pushes.expect_none().await;
+}
+
+#[file_serial(db)]
+#[tokio::test]
+async fn reading_only_rows_that_do_not_count_pushes_nothing() {
+    let (c, mut pushes) = couple_with_pushes(NO_WAIT).await;
+    let mut court = c.connect("court").await;
+    let edit = send_labelled(&mut court, &c.room_id, json!({ "notify": "silent" })).await;
+    let mut kaitlyn = c.connect("kaitlyn").await;
+    mark_read(&mut kaitlyn, &c.room_id, &edit).await;
+    assert_eq!(next_frame(&mut court).await["kind"], "Read");
+    pushes.expect_none().await;
+}
+
+/// Court deletes a channel and hears that it's gone.
+async fn delete_channel(court: &mut Ws, room_id: &str) {
+    send_json(court, json!({ "kind": "DeleteRoom", "room_id": room_id })).await;
+    assert_eq!(next_frame(court).await["kind"], "RoomDeleted");
+}
+
+#[file_serial(db)]
+#[tokio::test]
+async fn deleting_a_channel_with_unread_messages_pushes_the_lower_badge() {
+    let (c, mut pushes) = couple_with_pushes(NO_WAIT).await;
+    register(&c, c.court_id, "court-dev", "courtTOKEN").await;
+    let channel = c.new_room("Travel").await;
+    let mut court = c.connect("court").await;
+    send_message(&mut court, &c).await;
+    pushes.expect(PushAlert::Message, 1).await;
+    send_labelled(&mut court, &channel, json!({ "notify": "message" })).await;
+    pushes.expect(PushAlert::Message, 2).await;
+
+    let mut kaitlyn = c.connect("kaitlyn").await;
+    delete_channel(&mut court, &channel).await;
+    let got = pushes.next().await;
+    assert_eq!(got.token, "kaitTOKEN");
+    assert_eq!((got.alert, got.badge), (PushAlert::BadgeOnly, Some(1)));
+    // Court had nothing unread there, and the room is gone, so no count for it.
+    pushes.expect_none().await;
+    assert_eq!(next_frame(&mut kaitlyn).await["kind"], "RoomDeleted");
+    expect_silence(&mut kaitlyn).await;
+}
+
+#[file_serial(db)]
+#[tokio::test]
+async fn deleting_a_channel_with_nothing_unread_pushes_nothing() {
+    let (c, mut pushes) = couple_with_pushes(NO_WAIT).await;
+    let channel = c.new_room("Travel").await;
+    let mut court = c.connect("court").await;
+    send_labelled(&mut court, &channel, json!({ "notify": "silent" })).await;
+    delete_channel(&mut court, &channel).await;
+    pushes.expect_none().await;
+}
+
+#[file_serial(db)]
+#[tokio::test]
+async fn a_reactions_retry_is_dropped_once_its_channel_is_deleted() {
+    let (c, mut pushes) = couple_with_pushes(NO_WAIT).await;
+    let channel = c.new_room("Travel").await;
+    let mut court = c.connect("court").await;
+    let release = pushes.then_held(SendOutcome::Transient);
+    send_labelled(&mut court, &channel, json!({ "notify": "reaction" })).await;
+    pushes.expect(PushAlert::Reaction, 0).await;
+    delete_channel(&mut court, &channel).await;
+    release.send(()).unwrap();
+    pushes.expect_none().await;
+}
+
+#[file_serial(db)]
+#[tokio::test]
+async fn a_retry_goes_to_the_phones_new_token() {
+    let (c, mut pushes) = couple_with_pushes(NO_WAIT).await;
+    let mut court = c.connect("court").await;
+    let release = pushes.then_held(SendOutcome::Transient);
+    send_message(&mut court, &c).await;
+    assert_eq!(pushes.next().await.token, "kaitTOKEN");
+    register(&c, c.kait_id, "kait-dev", "newTOKEN").await;
+    release.send(()).unwrap();
+    assert_eq!(pushes.next().await.token, "newTOKEN");
+    pushes.expect_none().await;
 }

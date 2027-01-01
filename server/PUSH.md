@@ -17,10 +17,20 @@ the server only ever sees ciphertext). The sender labels each `Send` (`notify`,
 | `reaction` | no | `Little Love` / `💜 Your partner reacted to a message` |
 | `silent` | no | none, or the new badge alone if it `unsends` an unread message |
 
+Two more things lower the count, and each sends the new badge alone, with no text
+or sound:
+
+- **Reading.** When a `MarkRead` covers messages that counted, the reader's own
+  phones get it: the others, and the same phone if the message's push lands after
+  the read. A repeated `MarkRead` sends nothing.
+- **Deleting a channel.** Every member who had unread messages there gets it.
+
 The badge is the account's total unread count (`Store::unread_count`), the same
 count the app gets per room in `Unread` frames. If it can't be read, the push
-goes out without a badge. Counting and sending happen under one lock per account
-(`src/notify.rs`), so an older count never goes out after a newer one.
+goes out without a badge, and a badge-only push waits for a retry. Counting and
+sending a push happen under one lock per account (`src/notify.rs`), so an older
+count is never sent to APNs after a newer one. `Unread` frames have their own
+lock, so an open app never waits for APNs.
 
 The only payload metadata is the opaque `room_id` (custom data, for the tap
 deep-link). A push with text sets `mutable-content: 1` so the on-device
@@ -71,13 +81,17 @@ startup when it loaded successfully. Absent file → push simply stays disabled.
 
 APNs reports a permanently-dead token via a 410 `Unregistered`, or a 400
 `BadDeviceToken` / `DeviceTokenNotForTopic`. On any of these the server deletes
-that token row (`device_push_tokens`). Other failures are treated as transient:
-the token is kept and the push is tried again after 1, 5 and 30 seconds, with the
-badge counted again each time. A push for a message that has been read or unsent
-by then is dropped. Retries are in memory, so a server restart loses them.
+that token row (`device_push_tokens`). Other failures are treated as transient,
+including no answer within 5 seconds: the token is kept and the push is tried
+again after 1, 5 and 30 seconds, with the badge counted again each time. Only the
+phones that failed are tried again, by device id, so a phone that got a new token
+meanwhile is still reached. A push for a message that has been read or unsent by
+then is dropped, and so is one for a reaction whose channel was deleted. Retries
+are in memory, so a server restart loses them.
 
-A phone belongs to one account at a time: registering a token removes the same
-token, and the same device, from every other account.
+A phone belongs to one account at a time, and a token to one device: registering
+removes the same device from every other account, and the same token from every
+other device id.
 
 ## Manual on-device verification matrix
 

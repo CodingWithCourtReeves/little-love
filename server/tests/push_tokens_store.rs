@@ -231,3 +231,33 @@ async fn two_accounts_registering_one_phone_at_once_leave_one_owner() {
         assert_eq!(owners, 1, "round {round}");
     }
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_token_under_a_new_device_id_replaces_the_old_row_in_the_same_account() {
+    // Two rows would get that phone every push twice.
+    let store = common::fresh_store().await;
+    let (court, _kait) = common::seed_two_humans(&store).await;
+    for (device, token, kind) in [
+        ("old-id", "alertTOK", KIND_ALERT),
+        ("old-id", "voipTOK", KIND_VOIP),
+        ("ipad", "ipadTOK", KIND_ALERT),
+        ("new-id", "alertTOK", KIND_ALERT),
+    ] {
+        upsert_token(store.pool(), court, device, token, "sandbox", kind)
+            .await
+            .unwrap();
+    }
+
+    let mut alert: Vec<String> = tokens_for_account(store.pool(), court)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.apns_token)
+        .collect();
+    alert.sort();
+    assert_eq!(alert, ["alertTOK", "ipadTOK"]);
+    // The old id's VoIP token is a different one, so it stays until it's
+    // registered again too.
+    assert_eq!(voip_tokens_for(store.pool(), court).await.unwrap().len(), 1);
+}

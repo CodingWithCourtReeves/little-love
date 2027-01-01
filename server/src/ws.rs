@@ -25,7 +25,7 @@ use crate::invites::{
     create_invite_record, default_expiry, lookup_invite, mark_consumed, qr_png_base64,
     room_for_invite, InviteState,
 };
-use crate::notify::{spawn_after_send, spawn_unread, PushReason, Target};
+use crate::notify::{send_unread, spawn_push, PushReason, Target};
 use crate::profiles::{profile_for_account, upsert_profile};
 use crate::push::{PushAlert, PushMessage, PushSender, SendOutcome};
 use crate::push_tokens::{delete_token, delete_token_value, upsert_token};
@@ -36,7 +36,7 @@ use crate::rooms::{
     DeleteRoomOutcome, Member, MonogamyError, PairError,
 };
 use crate::routing::Routing;
-use crate::store::{MessageRow, Store};
+use crate::store::{MessageRow, Store, Unsend};
 use crate::wire::{
     error_codes, AuthClientFrame, AuthServerFrame, IdentifyPayload, Member as WireMember,
     PendingInvite, RoomClientFrame, RoomServerFrame, SendNotify,
@@ -86,11 +86,8 @@ pub struct AppState {
     /// Call invites held for callees not yet (re)connected — delivered when the
     /// callee's WS comes up (e.g. after a VoIP-push cold start).
     pub pending_calls: Arc<crate::calls::PendingCalls>,
-    /// Keeps each account's unread counts and pushes in order.
-    pub account_locks: Arc<crate::notify::AccountLocks>,
-    /// The wait before each retry of a failed push:
-    /// [`crate::notify::PUSH_RETRY_DELAYS`], or none in tests.
-    pub push_retry_delays: &'static [Duration],
+    /// Unread counts and pushes: their order and their retries.
+    pub notify: Arc<crate::notify::Notify>,
 }
 
 /// WSS close code for auth failures (spec §3.3 step 6).
@@ -1118,7 +1115,7 @@ async fn handle_subscribe(
 
     // Last, once everything it counts has been queued. Sent even at 0: this
     // phone may have missed hearing that another one read everything.
-    spawn_unread(state, me_in_room(me, room_id), None);
+    send_unread(state, me_in_room(me, room_id), None).await;
 }
 
 /// Me, as someone to tell about my own unread count in `room_id`.
@@ -1164,10 +1161,14 @@ async fn handle_mark_read(
             return;
         }
     };
+    let lowered_count = flipped.iter().any(|row| row.counts);
     // Group the just-read ids by sender, then relay one Read frame per sender.
     let mut by_sender: HashMap<i64, Vec<String>> = HashMap::new();
-    for (id, from_account_id) in flipped {
-        by_sender.entry(from_account_id).or_default().push(id);
+    for row in flipped {
+        by_sender
+            .entry(row.from_account_id)
+            .or_default()
+            .push(row.id);
     }
     for (from_account_id, message_ids) in by_sender {
         let sender = match lookup_full_account_by_id(store, from_account_id).await {
@@ -1184,7 +1185,13 @@ async fn handle_mark_read(
     // Answer even when nothing flipped: the app repeats a read until it hears
     // back, and the first answer may have been lost with its connection.
     let read_up_to = Some(up_to_message_id.to_string());
-    spawn_unread(state, me_in_room(me, room_id), read_up_to);
+    send_unread(state, me_in_room(me, room_id), read_up_to).await;
+    // For my phones that aren't connected, and for this one if the message's own
+    // push lands after the read. Only when something changed: a repeated read
+    // mustn't keep pushing.
+    if lowered_count {
+        spawn_push(state, me.id, room_id, PushReason::CountLowered);
+    }
 }
 
 /// Relay transient typing presence to the other room member(s). Best-effort:
@@ -1502,27 +1509,23 @@ async fn handle_send(
             });
         }
     }
-    if let Err(e) = store.insert_many(&rows).await {
-        error!("store.insert_many failed: {e}");
-        refuse("Internal", "");
-        return;
-    }
-    // The send itself is stored by now, so a failure here isn't a refusal: the
-    // app would send the unsend twice. The message just counts until it's read.
-    let unsent = match unsends.as_deref() {
-        Some(target) => match store.stop_counting(room_id, me.id, target).await {
-            Ok(changed) => changed,
-            Err(e) => {
-                error!("store.stop_counting failed: {e}");
-                false
-            }
-        },
-        None => false,
+    let unsend = unsends.as_deref().map(|message_id| Unsend {
+        room_id,
+        sender_account_id: me.id,
+        message_id,
+    });
+    let unsent = match store.insert_many(&rows, unsend).await {
+        Ok(stopped_counting) => stopped_counting,
+        Err(e) => {
+            error!("store.insert_many failed: {e}");
+            refuse("Internal", "");
+            return;
+        }
     };
     let push = match notify {
         SendNotify::Message => Some(PushReason::Message(id.clone())),
-        SendNotify::Reaction => Some(PushReason::Reaction),
-        SendNotify::Silent => unsent.then_some(PushReason::Unsent),
+        SendNotify::Reaction => Some(PushReason::Reaction(id.clone())),
+        SendNotify::Silent => unsent.then_some(PushReason::CountLowered),
     };
     for m in &members {
         if m.account_id == me.id {
@@ -1543,12 +1546,17 @@ async fn handle_send(
             client_msg_id: None,
         };
         state.routing.deliver(&m.username, frame).await;
-        let recipient = Target {
-            account_id: m.account_id,
-            username: m.username.clone(),
-            room_id: room_id.to_string(),
-        };
-        spawn_after_send(state, recipient, counts || unsent, push.clone());
+        if counts || unsent {
+            let recipient = Target {
+                account_id: m.account_id,
+                username: m.username.clone(),
+                room_id: room_id.to_string(),
+            };
+            send_unread(state, recipient, None).await;
+        }
+        if let Some(reason) = push.clone() {
+            spawn_push(state, m.account_id, room_id, reason);
+        }
     }
     // Echo the self-copy live to every open session for the sender, carrying
     // `client_msg_id` so the originating session can swap its optimistic echo
@@ -1912,8 +1920,9 @@ async fn handle_rename_room(
 /// Delete a channel for both partners. Only a member may, and never the
 /// partner chat (the unnamed room): a hidden button isn't enforcement, the
 /// partner can craft this frame. Every member gets `RoomDeleted` after the
-/// commit, the deleter included (it's their confirmation). No push: an
-/// offline partner learns from the next `Rooms` list. Every error carries
+/// commit, the deleter included (it's their confirmation). No push says so (an
+/// offline partner learns from the next `Rooms` list), but anyone who had unread
+/// messages there gets the lower badge. Every error carries
 /// `room_id` so the deleter's sheet can match it.
 async fn handle_delete_room(
     state: &AppState,
@@ -1966,8 +1975,8 @@ async fn handle_delete_room(
             return;
         }
     };
-    match delete_room_unless_last(store.pool(), room_id, me.id).await {
-        Ok(DeleteRoomOutcome::Deleted) => {}
+    let had_unread = match delete_room_unless_last(store.pool(), room_id, me.id).await {
+        Ok(DeleteRoomOutcome::Deleted { had_unread }) => had_unread,
         Ok(DeleteRoomOutcome::LastRoom) => {
             send_room_error(tx, error_codes::LAST_ROOM, room_id);
             return;
@@ -1981,13 +1990,18 @@ async fn handle_delete_room(
             send_room_error(tx, error_codes::INTERNAL, room_id);
             return;
         }
-    }
+    };
     let frame = RoomServerFrame::RoomDeleted {
         room_id: room_id.to_string(),
         deleted_by: me.username.clone(),
     };
     for m in &members {
         state.routing.deliver(&m.username, frame.clone()).await;
+        // Its unread messages are gone with it. No `Unread` frame: there's no
+        // room left to have a count.
+        if had_unread.contains(&m.account_id) {
+            spawn_push(state, m.account_id, room_id, PushReason::CountLowered);
+        }
     }
 }
 

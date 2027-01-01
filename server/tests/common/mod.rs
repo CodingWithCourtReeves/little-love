@@ -13,6 +13,7 @@ use littlelove_api::{
     accounts::{create_account, get_account_by_username},
     config::R2Config,
     invites::preview_invite,
+    notify::Notify,
     r2::R2Presigner,
     routing::Routing,
     store::Store,
@@ -68,17 +69,17 @@ pub fn build_app_with_push(
     store: Option<Store>,
     push: Option<std::sync::Arc<dyn littlelove_api::push::PushSender>>,
 ) -> Router {
-    build_app_with_push_retries(store, push, littlelove_api::notify::PUSH_RETRY_DELAYS)
+    router(app_state(store, push, Notify::default()))
 }
 
-/// [`build_app_with_push`] with the wait before each push retry chosen by the
-/// test, so retries don't take real seconds.
-pub fn build_app_with_push_retries(
+/// The server's state, with its retry timings chosen by the test so retries
+/// don't take real seconds.
+pub fn app_state(
     store: Option<Store>,
     push: Option<std::sync::Arc<dyn littlelove_api::push::PushSender>>,
-    push_retry_delays: &'static [std::time::Duration],
-) -> Router {
-    let state = AppState {
+    notify: Notify,
+) -> AppState {
+    AppState {
         routing: Routing::new(),
         store,
         r2: Some(test_presigner()),
@@ -86,9 +87,11 @@ pub fn build_app_with_push_retries(
         turn: None,
         http: reqwest::Client::new(),
         pending_calls: std::sync::Arc::new(littlelove_api::calls::PendingCalls::new()),
-        account_locks: std::sync::Arc::new(littlelove_api::notify::AccountLocks::new()),
-        push_retry_delays,
-    };
+        notify: std::sync::Arc::new(notify),
+    }
+}
+
+pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/accounts", post(create_account))
         .route(
@@ -442,6 +445,41 @@ pub async fn expect_unread(sock: &mut Ws, room_id: &str, count: i64, read_up_to:
 pub async fn expect_silence(sock: &mut Ws) {
     let quiet = tokio::time::timeout(std::time::Duration::from_millis(300), next_frame(sock)).await;
     assert!(quiet.is_err(), "expected no frame, got {quiet:?}");
+}
+
+/// A second connection to the test database whose queries fail after 100 ms of
+/// waiting for a lock. With [`lock_messages`] a test can make counting fail.
+pub async fn impatient_store() -> Store {
+    let url = format!("{}?options=-c%20lock_timeout%3D100ms", db_url());
+    Store::connect(&url).await.unwrap()
+}
+
+/// Returns once some query on this database is waiting for a lock.
+pub async fn wait_until_a_query_is_blocked(store: &Store) {
+    for _ in 0..500 {
+        let (blocked,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        if blocked {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no query is waiting for a lock");
+}
+
+/// Make every other use of `messages` wait until the transaction ends.
+pub async fn lock_messages(store: &Store) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = store.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE messages IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
 }
 
 /// Sign the **domain-separated** ConsumeInvite input (spec §8.5.1) over the

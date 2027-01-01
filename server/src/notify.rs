@@ -1,14 +1,17 @@
 //! Telling an account about a change to its unread messages: the `Unread`
 //! frame for its open sessions and the push for its phones.
 //!
-//! Invariant: a count made earlier never goes out after a later one, or the
-//! badge would show the older number until something else changed it. Every
-//! count-then-send here happens under one lock per account ([`AccountLocks`]),
-//! so whoever sends last also counted last. Counting after the change is
-//! committed is the caller's job.
+//! Invariant: of two frames, or of two pushes, the one counted earlier never
+//! goes out after the one counted later, or the older number would stay until
+//! something else changed it. Each count-then-send happens under a lock per
+//! account ([`AccountLocks`]), so whoever sends last also counted last.
+//! Counting after the change is committed is the caller's job.
 //!
-//! A push attempt can hold that lock for as long as APNs takes to answer, so
-//! nothing here is awaited by a socket loop: the public functions spawn.
+//! Frames and pushes have separate locks. A push attempt holds its lock for as
+//! long as APNs takes to answer, and an open app shouldn't wait for that to
+//! hear its count. Nothing keeps a frame and a push in order with each other,
+//! and Apple wouldn't either; every change that lowers the count also pushes
+//! the badge, so a phone that got an old number gets the new one after it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -32,9 +35,14 @@ pub const PUSH_RETRY_DELAYS: &[Duration] = &[
     Duration::from_secs(30),
 ];
 
+/// How long to wait before counting again for an `Unread` frame that couldn't
+/// be counted. Short: the app shows no badge number at all until it hears.
+pub const UNREAD_RETRY_DELAYS: &[Duration] = &[Duration::from_millis(250), Duration::from_secs(1)];
+
 /// One async lock per account, in memory: there is a single server instance,
 /// and [`crate::routing::Routing`] relies on that too. Waiters go in order.
-/// Don't take the same account's lock twice in one task: it would wait forever.
+/// Don't take the same lock for one account twice in one task: it would wait
+/// forever.
 #[derive(Default)]
 pub struct AccountLocks {
     /// Weak, so an account nobody is waiting on costs nothing: dead entries are
@@ -64,6 +72,38 @@ impl AccountLocks {
     }
 }
 
+/// What this module keeps between calls: whose turn it is, and how patient to
+/// be. One per server, in `AppState`.
+pub struct Notify {
+    /// Held to count and queue an `Unread` frame.
+    pub frame_locks: AccountLocks,
+    /// Held to count and make one push attempt.
+    pub push_locks: AccountLocks,
+    unread_retry_delays: &'static [Duration],
+    push_retry_delays: &'static [Duration],
+}
+
+impl Notify {
+    /// The production timings, or the test's own.
+    pub fn new(
+        unread_retry_delays: &'static [Duration],
+        push_retry_delays: &'static [Duration],
+    ) -> Self {
+        Self {
+            frame_locks: AccountLocks::new(),
+            push_locks: AccountLocks::new(),
+            unread_retry_delays,
+            push_retry_delays,
+        }
+    }
+}
+
+impl Default for Notify {
+    fn default() -> Self {
+        Self::new(UNREAD_RETRY_DELAYS, PUSH_RETRY_DELAYS)
+    }
+}
+
 /// An account to tell, and the room it's about.
 #[derive(Debug, Clone)]
 pub struct Target {
@@ -73,24 +113,35 @@ pub struct Target {
     pub room_id: String,
 }
 
-/// Why a phone gets a push.
+/// Why a phone gets a push. The ids are the server's.
 #[derive(Debug, Clone)]
 pub enum PushReason {
-    /// A new message, by its server id: once it's read or unsent there's
-    /// nothing left to announce.
+    /// A new message: once it's read or unsent there's nothing left to
+    /// announce.
     Message(String),
-    /// A reaction to one of their messages.
-    Reaction,
-    /// An unsend lowered the count.
-    Unsent,
+    /// A reaction to one of their messages: still news after it's read, but not
+    /// once its room is deleted.
+    Reaction(String),
+    /// Something other than a new message changed the count: a read, an unsend,
+    /// or a deleted channel.
+    CountLowered,
 }
 
 impl PushReason {
     fn alert(&self) -> PushAlert {
         match self {
             Self::Message(_) => PushAlert::Message,
-            Self::Reaction => PushAlert::Reaction,
-            Self::Unsent => PushAlert::BadgeOnly,
+            Self::Reaction(_) => PushAlert::Reaction,
+            Self::CountLowered => PushAlert::BadgeOnly,
+        }
+    }
+
+    /// Whether there's still something to tell `account_id`.
+    async fn still_holds(&self, store: &Store, account_id: i64) -> anyhow::Result<bool> {
+        match self {
+            Self::Message(id) => store.is_unread_message(id, account_id).await,
+            Self::Reaction(id) => store.has_message(id, account_id).await,
+            Self::CountLowered => Ok(true),
         }
     }
 }
@@ -98,66 +149,34 @@ impl PushReason {
 /// Send `target` its unread count for the room, on every open session.
 /// `read_up_to` is the `MarkRead` watermark this answers, if it answers one.
 ///
-/// Call it after the change is committed and after queueing any frame the
-/// count should follow.
-pub fn spawn_unread(state: &AppState, target: Target, read_up_to: Option<String>) {
-    let state = state.clone();
-    tokio::spawn(async move {
-        let _turn = state.account_locks.lock(target.account_id).await;
-        deliver_unread(&state, &target, read_up_to).await;
-    });
-}
-
-/// Tell the recipient of a `Send` what it changed: the new count if
-/// `count_changed`, then the push if there's a reason for one.
-///
-/// Call it after the `Message` frame is queued, so the count follows it. A push
-/// goes out even with a session open: iOS keeps a backgrounded app's socket
-/// alive for a while, so a live session doesn't mean anyone is looking. The app
-/// hides the banner itself when it's in front.
-pub fn spawn_after_send(
-    state: &AppState,
-    target: Target,
-    count_changed: bool,
-    push: Option<PushReason>,
-) {
-    if !count_changed && push.is_none() {
+/// Call it after the change is committed and after queueing any frame the count
+/// should follow. Returns after the first try, so the count directly follows
+/// that frame. If it couldn't be counted, it's tried again in the background:
+/// without a count the app shows no badge number until it reconnects.
+pub async fn send_unread(state: &AppState, target: Target, read_up_to: Option<String>) {
+    if try_unread(state, &target, &read_up_to).await {
         return;
     }
     let state = state.clone();
     tokio::spawn(async move {
-        let mut turn = state.account_locks.lock(target.account_id).await;
-        if count_changed {
-            deliver_unread(&state, &target, None).await;
-        }
-        let (Some(sender), Some(store), Some(reason)) = (&state.push, &state.store, &push) else {
-            return;
-        };
-        let mut phones = Phones::All;
-        let mut delays = state.push_retry_delays.iter();
-        loop {
-            let Some(failed) = try_push(sender, store, &target, reason, phones).await else {
-                return;
-            };
-            // Never wait out a delay holding the lock: everything else this
-            // account should hear would wait with it.
-            drop(turn);
-            let Some(delay) = delays.next() else {
-                warn!(room_id = %target.room_id, alert = ?reason.alert(), "push: giving up");
-                return;
-            };
+        for delay in state.notify.unread_retry_delays {
             tokio::time::sleep(*delay).await;
-            phones = failed;
-            turn = state.account_locks.lock(target.account_id).await;
+            if try_unread(&state, &target, &read_up_to).await {
+                return;
+            }
         }
+        // A read stays unconfirmed, so the app sends it again later.
+        warn!(room_id = %target.room_id, "unread count: giving up");
     });
 }
 
-/// Count and deliver. The caller holds the account's lock.
-async fn deliver_unread(state: &AppState, target: &Target, read_up_to: Option<String>) {
+/// Count and deliver, once. False if it couldn't be counted: no frame then,
+/// rather than a made-up number.
+async fn try_unread(state: &AppState, target: &Target, read_up_to: &Option<String>) -> bool {
     let Some(store) = state.store.as_ref() else {
-        return;
+        return true;
     };
+    let _turn = state.notify.frame_locks.lock(target.account_id).await;
     match store
         .unread_count_in_room(target.account_id, &target.room_id)
         .await
@@ -166,56 +185,93 @@ async fn deliver_unread(state: &AppState, target: &Target, read_up_to: Option<St
             let frame = RoomServerFrame::Unread {
                 room_id: target.room_id.clone(),
                 count,
-                read_up_to,
+                read_up_to: read_up_to.clone(),
             };
             state.routing.deliver(&target.username, frame).await;
+            true
         }
-        // No frame rather than a made-up number. A read stays unconfirmed, so
-        // the app sends it again.
-        Err(e) => warn!(room_id = %target.room_id, "unread_count_in_room failed: {e}"),
+        Err(e) => {
+            warn!(room_id = %target.room_id, "unread_count_in_room failed: {e}");
+            false
+        }
     }
+}
+
+/// Push to all of an account's phones, and try again the ones APNs didn't take.
+/// Spawned, so a socket loop never waits for APNs.
+///
+/// Call it after the change is committed. A push goes out even with a session
+/// open: iOS keeps a backgrounded app's socket alive for a while, so a live
+/// session doesn't mean anyone is looking. The app hides the banner itself when
+/// it's in front.
+pub fn spawn_push(state: &AppState, account_id: i64, room_id: &str, reason: PushReason) {
+    let (Some(sender), Some(store)) = (state.push.clone(), state.store.clone()) else {
+        return;
+    };
+    let notify = state.notify.clone();
+    let room_id = room_id.to_string();
+    tokio::spawn(async move {
+        let mut phones = Phones::All;
+        let mut delays = notify.push_retry_delays.iter();
+        loop {
+            // Held for one attempt, never for a delay: the account's other
+            // pushes would wait with it.
+            let turn = notify.push_locks.lock(account_id).await;
+            let failed = try_push(&sender, &store, account_id, &room_id, &reason, phones).await;
+            drop(turn);
+            let Some(failed) = failed else {
+                return;
+            };
+            let Some(delay) = delays.next() else {
+                warn!(room_id = %room_id, alert = ?reason.alert(), "push: giving up");
+                return;
+            };
+            tokio::time::sleep(*delay).await;
+            phones = failed;
+        }
+    });
 }
 
 /// Which of an account's phones an attempt is for.
 enum Phones {
     All,
-    /// The tokens that failed last time.
+    /// The device ids that failed last time. Not their tokens: Apple can give a
+    /// phone a new one while this waits.
     Only(HashSet<String>),
 }
 
 impl Phones {
-    fn includes(&self, token: &str) -> bool {
+    fn includes(&self, device_id: &str) -> bool {
         match self {
             Self::All => true,
-            Self::Only(tokens) => tokens.contains(token),
+            Self::Only(devices) => devices.contains(device_id),
         }
     }
 }
 
 /// One attempt at a push, to every phone in `phones` at once. Returns the
 /// phones worth trying again, or `None` when there's nothing more to do. The
-/// caller holds the account's lock.
+/// caller holds the account's push lock.
 ///
-/// Everything is read fresh each time: the badge, whether the message is still
-/// unread, and the tokens, since a phone may have signed into another account
+/// Everything is read fresh each time: the badge, whether the reason still
+/// holds, and the tokens, since a phone may have signed into another account
 /// while this waited.
 async fn try_push(
     sender: &Arc<dyn PushSender>,
     store: &Store,
-    target: &Target,
+    account_id: i64,
+    room_id: &str,
     reason: &PushReason,
     phones: Phones,
 ) -> Option<Phones> {
-    if let PushReason::Message(id) = reason {
-        match store.is_unread_message(id, target.account_id).await {
-            Ok(true) => {}
-            Ok(false) => return None,
-            // Can't tell, so announce it: a notification too many beats a
-            // message nobody hears about.
-            Err(e) => warn!("push: is_unread_message failed: {e}"),
-        }
+    match reason.still_holds(store, account_id).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        // Can't tell, so announce it: a notification too many beats a message
+        // nobody hears about.
+        Err(e) => warn!("push: still_holds failed: {e}"),
     }
-    let badge = match store.unread_count(target.account_id).await {
+    let badge = match store.unread_count(account_id).await {
         Ok(n) => Some(u32::try_from(n).unwrap_or(u32::MAX)),
         Err(e) => {
             warn!("push: unread_count failed: {e}");
@@ -226,20 +282,20 @@ async fn try_push(
     if alert == PushAlert::BadgeOnly && badge.is_none() {
         return Some(phones); // Nothing to say until it can be counted.
     }
-    let mut tokens = match tokens_for_account(store.pool(), target.account_id).await {
+    let mut tokens = match tokens_for_account(store.pool(), account_id).await {
         Ok(tokens) => tokens,
         Err(e) => {
             warn!("push: tokens_for_account failed: {e}");
             return Some(phones);
         }
     };
-    tokens.retain(|t| phones.includes(&t.apns_token));
+    tokens.retain(|t| phones.includes(&t.device_id));
 
     let attempts = tokens.into_iter().map(|t| async move {
         let msg = PushMessage {
             token: t.apns_token,
             environment: t.environment,
-            room_id: target.room_id.clone(),
+            room_id: room_id.to_string(),
             alert,
             badge,
             push_type: PushKind::Alert,
@@ -248,7 +304,7 @@ async fn try_push(
         };
         let outcome = sender.send(&msg).await;
         tracing::debug!(
-            account_id = target.account_id,
+            account_id,
             env = %msg.environment,
             ?alert,
             ?badge,
@@ -257,11 +313,9 @@ async fn try_push(
         );
         match outcome {
             SendOutcome::Delivered => None,
-            SendOutcome::Transient => Some(msg.token),
+            SendOutcome::Transient => Some(t.device_id),
             SendOutcome::DropToken => {
-                if let Err(e) =
-                    delete_token_value(store.pool(), target.account_id, &msg.token).await
-                {
+                if let Err(e) = delete_token_value(store.pool(), account_id, &msg.token).await {
                     warn!("push: delete_token_value failed: {e}");
                 }
                 None

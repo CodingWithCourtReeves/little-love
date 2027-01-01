@@ -4,10 +4,17 @@
 use serde_json::json;
 use serial_test::file_serial;
 
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+use littlelove_api::notify::{send_unread, Notify, Target};
+use littlelove_api::wire::RoomServerFrame;
+use littlelove_api::ws::AppState;
+
 mod common;
 use common::{
-    expect_message, expect_silence, expect_unread, mark_read, next_frame, send_json, send_labelled,
-    Couple, Ws,
+    app_state, expect_message, expect_silence, expect_unread, impatient_store, lock_messages,
+    mark_read, next_frame, router, send_json, send_labelled, Couple, Ws,
 };
 
 /// A plain message, labelled the way the app labels one.
@@ -270,4 +277,135 @@ async fn a_refused_unsend_changes_nothing() {
     let f = next_frame(&mut court).await;
     assert_eq!(f["code"], "FanOutMismatch", "{f}");
     assert_eq!(c.store.unread_count(c.kait_id).await.unwrap(), 1);
+}
+
+#[file_serial(db)]
+#[tokio::test]
+async fn an_unsend_that_cannot_stop_its_target_counting_is_refused_whole() {
+    // Otherwise the message is gone from the chat and still on the badge.
+    let impatient = impatient_store().await;
+    let c = Couple::with_app(|_| router(app_state(Some(impatient), None, Notify::default()))).await;
+    let mut court = c.connect("court").await;
+    let id = send_labelled(&mut court, &c.room_id, message()).await;
+
+    let mut holding = c.store.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM messages WHERE id = $1 FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *holding)
+        .await
+        .unwrap();
+    let client_msg_id = uuid::Uuid::new_v4().to_string();
+    send_json(
+        &mut court,
+        json!({
+            "kind": "Send",
+            "room_id": c.room_id,
+            "bodies": { common::x25519_b64("kaitlyn"): "ct", common::x25519_b64("court"): "ct" },
+            "client_msg_id": client_msg_id,
+            "notify": "silent",
+            "unsends": id,
+        }),
+    )
+    .await;
+    let f = next_frame(&mut court).await;
+    assert_eq!(f["code"], "Internal", "{f}");
+    assert_eq!(f["client_msg_id"], client_msg_id, "{f}");
+    holding.rollback().await.unwrap();
+
+    let stored = c
+        .store
+        .messages_for_recipient(&c.room_id, c.kait_id, None)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1, "only the message itself");
+    assert_eq!(c.store.unread_count(c.kait_id).await.unwrap(), 1);
+}
+
+/// The server's state on a store whose queries fail while `messages` is locked,
+/// with kaitlyn's session as a plain channel.
+async fn state_that_can_fail_to_count(
+    c: &Couple,
+    retry_delays: &'static [Duration],
+) -> (AppState, Target, mpsc::UnboundedReceiver<RoomServerFrame>) {
+    let notify = Notify::new(retry_delays, &[]);
+    let state = app_state(Some(impatient_store().await), None, notify);
+    let (tx, rx) = mpsc::unbounded_channel();
+    state.routing.register("kaitlyn".into(), tx).await;
+    let target = Target {
+        account_id: c.kait_id,
+        username: "kaitlyn".into(),
+        room_id: c.room_id.clone(),
+    };
+    (state, target, rx)
+}
+
+async fn next_unread(rx: &mut mpsc::UnboundedReceiver<RoomServerFrame>) -> Option<String> {
+    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("an Unread frame should be sent")
+        .unwrap();
+    match frame {
+        RoomServerFrame::Unread {
+            count: 0,
+            read_up_to,
+            ..
+        } => read_up_to,
+        other => panic!("expected Unread with 0, got {other:?}"),
+    }
+}
+
+#[file_serial(db)]
+#[tokio::test]
+async fn a_count_is_made_only_once_it_is_its_turn_to_go_out() {
+    // Counting first and waiting after would send the older number last.
+    let c = Couple::new().await;
+    let (state, target, mut rx) = state_that_can_fail_to_count(&c, &[]).await;
+    let someone_elses_turn = state.notify.frame_locks.lock(c.kait_id).await;
+    let waiting = {
+        let state = state.clone();
+        tokio::spawn(async move { send_unread(&state, target, None).await })
+    };
+    let early = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+    assert!(early.is_err(), "it went out of turn: {early:?}");
+
+    let mut court = c.connect("court").await;
+    send_labelled(&mut court, &c.room_id, message()).await;
+    drop(someone_elses_turn);
+    waiting.await.unwrap();
+    let frame = rx.recv().await.unwrap();
+    assert!(
+        matches!(frame, RoomServerFrame::Unread { count: 1, .. }),
+        "{frame:?}"
+    );
+}
+
+#[file_serial(db)]
+#[tokio::test]
+async fn an_unread_count_that_failed_is_tried_again() {
+    const SOON: &[Duration] = &[Duration::from_millis(1); 50];
+    let c = Couple::new().await;
+    let (state, target, mut rx) = state_that_can_fail_to_count(&c, SOON).await;
+    let lock = lock_messages(&c.store).await;
+    send_unread(&state, target, Some("01J".into())).await;
+    // Longer than one count takes to fail.
+    let early = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+    assert!(early.is_err(), "it can't have been counted: {early:?}");
+    lock.rollback().await.unwrap();
+    assert_eq!(next_unread(&mut rx).await.as_deref(), Some("01J"));
+}
+
+#[file_serial(db)]
+#[tokio::test]
+async fn waiting_to_count_again_holds_up_no_other_count() {
+    const AN_HOUR: &[Duration] = &[Duration::from_secs(3600)];
+    let c = Couple::new().await;
+    let (state, target, mut rx) = state_that_can_fail_to_count(&c, AN_HOUR).await;
+    let lock = lock_messages(&c.store).await;
+    send_unread(&state, target.clone(), Some("first".into())).await;
+    let early = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+    assert!(early.is_err(), "it can't have been counted: {early:?}");
+    lock.rollback().await.unwrap();
+
+    send_unread(&state, target, Some("second".into())).await;
+    assert_eq!(next_unread(&mut rx).await.as_deref(), Some("second"));
 }

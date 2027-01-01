@@ -99,6 +99,18 @@ use a2::{
 use std::sync::Arc;
 use tracing::warn;
 
+/// How long APNs gets to answer one request. It normally takes well under a
+/// second, and an account's other pushes wait meanwhile. A late success costs at
+/// most a repeat, which replaces the first banner (same collapse id).
+const APNS_TIMEOUT_SECS: u64 = 5;
+
+fn client_config(endpoint: Endpoint) -> ClientConfig {
+    ClientConfig {
+        request_timeout_secs: Some(APNS_TIMEOUT_SECS),
+        ..ClientConfig::new(endpoint)
+    }
+}
+
 /// `a2`-backed APNs transport. Holds one HTTP/2 client per environment so a
 /// couple's mixed sandbox/production tokens both work from a single sender.
 pub struct ApnsSender {
@@ -112,12 +124,8 @@ impl ApnsSender {
     pub fn new(cfg: &crate::config::ApnsConfig) -> anyhow::Result<Self> {
         let mk = |endpoint: Endpoint| -> anyhow::Result<Client> {
             let mut pem = cfg.key_p8.as_bytes();
-            let client = Client::token(
-                &mut pem,
-                &cfg.key_id,
-                &cfg.team_id,
-                ClientConfig::new(endpoint),
-            )?;
+            let client =
+                Client::token(&mut pem, &cfg.key_id, &cfg.team_id, client_config(endpoint))?;
             Ok(client)
         };
         Ok(Self {
@@ -355,6 +363,12 @@ mod tests {
     fn a_reaction_collapse_id_fits_apns_64_bytes() {
         let id = collapse_id(PushAlert::Reaction, &ulid::Ulid::new().to_string()).unwrap();
         assert!(a2::CollapseId::new(&id).is_ok());
+    }
+
+    #[test]
+    fn apns_gets_five_seconds_to_answer() {
+        let config = client_config(Endpoint::Sandbox);
+        assert_eq!(config.request_timeout_secs, Some(5));
     }
 
     #[test]
