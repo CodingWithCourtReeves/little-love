@@ -48,6 +48,8 @@ sealed class MessageContent {
               caption: (cap == null || cap.isEmpty) ? null : cap,
               replyTo: _replyOf(j),
             );
+          case 'photos':
+            return PhotosContent._decode(j) ?? UnsupportedContent(raw);
           case 'audio':
             final cap = j['caption'] as String?;
             return AudioContent(
@@ -59,6 +61,7 @@ sealed class MessageContent {
             return ReactionContent(
               targetId: (j['target'] as String?) ?? '',
               emoji: (j['emoji'] as String?) ?? '',
+              photo: photoIndexOf(j['photo']),
             );
           case 'delete':
             return DeleteContent(targetId: (j['target'] as String?) ?? '');
@@ -137,9 +140,16 @@ class TextContent extends MessageContent {
 /// bubble, so reactions never appear in the timeline or bump unread state. An
 /// empty [emoji] removes this sender's reaction (toggle off).
 class ReactionContent extends MessageContent {
-  const ReactionContent({required this.targetId, required this.emoji});
+  const ReactionContent({
+    required this.targetId,
+    required this.emoji,
+    this.photo = 0,
+  });
   final String targetId;
   final String emoji;
+
+  /// Which photo of a group this is on; 0 for any other message.
+  final int photo;
 
   @override
   String encode() => jsonEncode({
@@ -147,6 +157,7 @@ class ReactionContent extends MessageContent {
     'kind': 'reaction',
     'target': targetId,
     'emoji': emoji,
+    if (photo > 0) 'photo': photo,
   });
 }
 
@@ -253,6 +264,48 @@ class FileContent extends MessageContent {
     if (caption != null && caption!.isNotEmpty) 'caption': caption,
     if (replyTo != null) 'replyTo': replyTo!.toJson(),
     ...descriptor.toJson(),
+  });
+}
+
+/// Photos and videos sent together: one message, so one unread and one
+/// notification. One on its own is a [FileContent].
+class PhotosContent extends MessageContent {
+  const PhotosContent(this.items, {this.caption, this.replyTo});
+
+  static const maxItems = maxPhotosPerMessage;
+
+  /// In the order they were picked. Never empty.
+  final List<AttachmentDescriptor> items;
+  final String? caption;
+  final ReplyRef? replyTo;
+
+  /// Null when [j] has no usable items, so the caller can keep the raw message
+  /// hidden instead of showing its JSON (keys included) as text.
+  static PhotosContent? _decode(Map<String, Object?> j) {
+    try {
+      final items = [
+        for (final i in j['items'] as List)
+          AttachmentDescriptor.fromJson(Map<String, Object?>.from(i as Map)),
+      ];
+      if (items.isEmpty) return null;
+      final cap = j['caption'] as String?;
+      return PhotosContent(
+        items,
+        caption: (cap == null || cap.isEmpty) ? null : cap,
+        replyTo: _replyOf(j),
+      );
+    } on TypeError {
+      return null;
+    }
+  }
+
+  @override
+  String encode() => jsonEncode({
+    'v': 1,
+    'kind': 'photos',
+    'items': [for (final d in items) d.toJson()],
+    if (caption != null && caption!.isNotEmpty) 'caption': caption,
+    if (replyTo != null) 'replyTo': replyTo!.toJson(),
   });
 }
 

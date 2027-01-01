@@ -25,7 +25,7 @@ import 'message_search.dart';
 /// SQLCipher-backed production impl, and a `.test` factory that wraps a plain
 /// ffi [Database] so unit tests skip the native crypto layer.
 abstract class MessageDb {
-  static const schemaVersion = 8;
+  static const schemaVersion = 9;
 
   /// SQLCipher-backed impl living at `<app-support>/messages.db`.
   static Future<MessageDb> open() async {
@@ -67,6 +67,7 @@ abstract class MessageDb {
         reply_to      TEXT,
         channel_update TEXT,
         raw_body      TEXT,
+        album         TEXT,
         PRIMARY KEY (id)
       )
     ''');
@@ -163,6 +164,16 @@ abstract class MessageDb {
         'INSERT INTO messages_fts(rowid, body) '
         'SELECT rowid, body FROM messages WHERE deleted = 0',
       );
+    }
+    if (oldV < 9) {
+      // Photos sent together: the JSON-encoded descriptors. Null default, so
+      // existing rows read as not a group. Guarded like v6.
+      final have = (await db.rawQuery(
+        'PRAGMA table_info(messages)',
+      )).map((c) => c['name']).toSet();
+      if (!have.contains('album')) {
+        await db.execute('ALTER TABLE messages ADD COLUMN album TEXT');
+      }
     }
   }
 
@@ -295,7 +306,12 @@ abstract class MessageDb {
 
   /// Set [username] → [emoji] on [targetId], or remove it when [emoji] is empty.
   /// No-op if the target isn't stored.
-  Future<void> applyReaction(String targetId, String username, String emoji);
+  Future<void> applyReaction(
+    String targetId,
+    String username,
+    String emoji, {
+    int photo = 0,
+  });
 
   /// Apply an edit onto [targetId]: replace its body with [text] and its link
   /// preview with [preview] (null clears it), and flag it edited. Only the author
@@ -497,7 +513,7 @@ class SqliteMessageDb implements MessageDb {
   Future<List<AttachmentDescriptor>> purgeRoom(String roomId) async {
     final attached = await _db.query(
       'messages',
-      columns: ['attachment', 'channel_update'],
+      columns: ['attachment', 'album', 'channel_update'],
       where:
           'room_id = ? AND '
           '(attachment IS NOT NULL OR channel_update IS NOT NULL)',
@@ -507,7 +523,10 @@ class SqliteMessageDb implements MessageDb {
     // decrypted copy cached on disk.
     final descriptors = [
       for (final r in attached) ...[
-        if (r['attachment'] case final String a)
+        // A group's first photo is also its `attachment`.
+        if (r['album'] case final String a)
+          ..._decodeAlbum(a)
+        else if (r['attachment'] case final String a)
           AttachmentDescriptor.fromJson(jsonDecode(a) as Map<String, Object?>),
         if (_decodeChannelUpdate(r['channel_update'])?.picture
             case PhotoPicture(:final descriptor))
@@ -555,8 +574,10 @@ class SqliteMessageDb implements MessageDb {
   Future<void> applyReaction(
     String targetId,
     String username,
-    String emoji,
-  ) async {
+    String emoji, {
+    int photo = 0,
+  }) async {
+    final key = Msg.reactionKey(username, photo);
     final row = await _db.query(
       'messages',
       where: 'id = ?',
@@ -568,9 +589,9 @@ class SqliteMessageDb implements MessageDb {
         (jsonDecode(row.first['reactions'] as String) as Map<String, Object?>)
             .map((k, v) => MapEntry(k, v as String));
     if (emoji.isEmpty) {
-      reactions.remove(username);
+      reactions.remove(key);
     } else {
-      reactions[username] = emoji;
+      reactions[key] = emoji;
     }
     await _db.update(
       'messages',
@@ -839,6 +860,9 @@ class SqliteMessageDb implements MessageDb {
     'attachment': m.attachment == null
         ? null
         : jsonEncode(m.attachment!.toJson()),
+    'album': m.album.isEmpty
+        ? null
+        : jsonEncode([for (final d in m.album) d.toJson()]),
     'link_preview': m.linkPreview == null
         ? null
         : jsonEncode(m.linkPreview!.toJson()),
@@ -850,6 +874,12 @@ class SqliteMessageDb implements MessageDb {
     'channel_update': m.channelUpdate?.encode(),
     'raw_body': m.unsupportedBody,
   };
+
+  static List<AttachmentDescriptor> _decodeAlbum(Object? column) => [
+    if (column != null)
+      for (final d in jsonDecode(column as String) as List)
+        AttachmentDescriptor.fromJson(d as Map<String, Object?>),
+  ];
 
   /// JSON column codec for a [ReplyRef] (message rows and drafts share it).
   static String? _encodeReply(ReplyRef? r) =>
@@ -873,6 +903,7 @@ class SqliteMessageDb implements MessageDb {
         : AttachmentDescriptor.fromJson(
             jsonDecode(r['attachment'] as String) as Map<String, Object?>,
           ),
+    album: _decodeAlbum(r['album']),
     linkPreview: r['link_preview'] == null
         ? null
         : LinkPreview.fromJson(

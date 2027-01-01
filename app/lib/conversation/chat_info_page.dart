@@ -18,7 +18,6 @@ import '../theme/love_toast.dart';
 import '../wallpaper/wallpaper_controller.dart';
 import '../wallpaper/wallpaper_screen.dart';
 import '../wallpaper/wallpaper_selection.dart';
-import '../wire/message.dart';
 import 'chat_info_chrome.dart';
 import 'delete_channel_sheet.dart';
 import 'message_store.dart';
@@ -155,7 +154,7 @@ class ChatInfoPage extends ConsumerWidget {
   /// "Photos and videos 48" (with the newest four as a strip), "Voice messages
   /// 12", "Links 9". Each row opens the [SharedMediaPage] on its kind.
   Widget _sharedSection(BuildContext context, SharedContent shared) {
-    String count(List<Msg> l) => l.isEmpty ? 'None' : '${l.length}';
+    String count(List<Object> l) => l.isEmpty ? 'None' : '${l.length}';
     void open(int tab) => Navigator.of(context).push(
       SharedMediaPage.route(
         room: room,
@@ -193,12 +192,11 @@ class ChatInfoPage extends ConsumerWidget {
                                   borderRadius: BorderRadius.circular(8),
                                   child: SharedMediaTile(
                                     key: sharedTileKey(strip[i]),
-                                    descriptor: strip[i].attachment!,
+                                    descriptor: strip[i].item,
                                     onTap: onOpenAttachment == null
                                         ? null
-                                        : () => onOpenAttachment!(
-                                            strip[i].attachment!,
-                                          ),
+                                        : () =>
+                                              onOpenAttachment!(strip[i].item),
                                   ),
                                 )
                               : const SizedBox.shrink(),

@@ -121,6 +121,7 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
     clientMsgId: base.clientMsgId,
     sendStatus: base.sendStatus,
     attachment: base.attachment,
+    album: base.album,
     linkPreview: preview,
     reactions: base.reactions,
     callOutcome: base.callOutcome,
@@ -262,17 +263,25 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   /// replayed yet — targets always precede their reactions, so this is rare).
   /// Idempotent: re-applying the same value is a cheap rewrite, so the optimi-
   /// stic local apply and the server echo converge.
-  void applyReaction(String targetId, String username, String emoji) {
+  ///
+  /// [photo] is the photo of a group it is on ([Msg.reactionKey]).
+  void applyReaction(
+    String targetId,
+    String username,
+    String emoji, {
+    int photo = 0,
+  }) {
+    final key = Msg.reactionKey(username, photo);
     final idx = state.indexWhere((m) => m.id == targetId);
     if (idx < 0) return;
     final current = state[idx].reactions;
-    if (emoji.isEmpty && !current.containsKey(username)) return;
-    if (current[username] == emoji && emoji.isNotEmpty) return;
+    if (emoji.isEmpty && !current.containsKey(key)) return;
+    if (current[key] == emoji && emoji.isNotEmpty) return;
     final next = Map<String, String>.from(current);
     if (emoji.isEmpty) {
-      next.remove(username);
+      next.remove(key);
     } else {
-      next[username] = emoji;
+      next[key] = emoji;
     }
     final list = [...state];
     list[idx] = state[idx].copyWith(reactions: next);

@@ -153,6 +153,10 @@ RoomPreview _describe(
   final caption = _collapse(m.body);
   final (PreviewIcon? icon, String text) = switch (m.attachment) {
     null => (null, caption),
+    _ when m.album.length > 1 => (
+      m.album.every((d) => d.isVideo) ? PreviewIcon.video : PreviewIcon.photo,
+      caption.isNotEmpty ? caption : mediaCountLabel(m.album),
+    ),
     AttachmentDescriptor(isAudio: true, :final durationMs) => (
       PreviewIcon.voice,
       _voiceLabel(durationMs),

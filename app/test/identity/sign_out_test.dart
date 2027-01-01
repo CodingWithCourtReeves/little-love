@@ -112,7 +112,12 @@ class _FakeMessageDb implements MessageDb {
   @override
   Future<List<AttachmentDescriptor>> purgeRoom(String roomId) async => const [];
   @override
-  Future<void> applyReaction(String t, String u, String e) async {}
+  Future<void> applyReaction(
+    String t,
+    String u,
+    String e, {
+    int photo = 0,
+  }) async {}
   @override
   Future<void> applyEdit(
     String targetId, {

@@ -68,6 +68,37 @@ Uint8List _encodeUnderBudget(
   }
 }
 
+/// Hard cap on a [buildPlaceholder] JPEG. Each photo in a group costs this plus
+/// ~500 bytes of keys and metadata, so a full group (`PhotosContent.maxItems`)
+/// fits one message with room for a long caption.
+const maxPlaceholderBytes = 1000;
+
+/// A tiny JPEG of [bytes], shown stretched and blurry until the real preview
+/// has downloaded.
+Future<Uint8List> buildPlaceholder(Uint8List bytes) async {
+  final decoded = img.decodeImage(bytes);
+  if (decoded == null) throw const FormatException('undecodable image');
+  late Uint8List out;
+  for (final edge in const [32, 24, 16, 8]) {
+    final small = decoded.width >= decoded.height
+        ? img.copyResize(
+            decoded,
+            width: edge,
+            interpolation: img.Interpolation.average,
+          )
+        : img.copyResize(
+            decoded,
+            height: edge,
+            interpolation: img.Interpolation.average,
+          );
+    for (final q in const [60, 40, 20]) {
+      out = Uint8List.fromList(img.encodeJpg(small, quality: q));
+      if (out.length <= maxPlaceholderBytes) return out;
+    }
+  }
+  return out;
+}
+
 /// Downscale image [bytes] to a JPEG no wider/taller than [maxEdge] and no
 /// larger than [maxThumbBytes] (quality fitted to the budget). Returns the
 /// original dimensions alongside the thumbnail. Defaults suit inline message

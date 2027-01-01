@@ -17,7 +17,14 @@ import 'message_store.dart';
 
 /// A room's shared content, newest first: photos and videos ([media]), voice
 /// memos ([voice]) and messages carrying a link ([links]).
-typedef SharedContent = ({List<Msg> media, List<Msg> voice, List<Msg> links});
+typedef SharedContent = ({
+  List<SharedMedia> media,
+  List<Msg> voice,
+  List<Msg> links,
+});
+
+/// One photo or video, and where it is: photo [index] of [msg].
+typedef SharedMedia = ({Msg msg, int index, AttachmentDescriptor item});
 
 /// Sorts [messages] (oldest first, as the store keeps them) into
 /// [SharedContent]. The store holds the room's whole history once the router
@@ -35,7 +42,7 @@ SharedContent sharedContent(List<Msg> messages) {
   return (
     media: [
       for (final m in shared)
-        if (m.attachment != null && !m.attachment!.isAudio) m,
+        for (final (i, item) in m.media.indexed) (msg: m, index: i, item: item),
     ],
     voice: [
       for (final m in shared)
@@ -53,7 +60,8 @@ SharedContent sharedContent(List<Msg> messages) {
 /// thumbnail for its whole life, so it MUST be keyed by message, never by
 /// position: the lists are newest first and live, and a positional tile would
 /// keep showing the old photo while opening the one now in its slot.
-Key sharedTileKey(Msg m) => ValueKey('shared-media-${m.clientMsgId ?? m.id}');
+Key sharedTileKey(SharedMedia s) =>
+    ValueKey('shared-media-${s.msg.clientMsgId ?? s.msg.id}-${s.index}');
 
 /// Full-screen gallery of a room's shared content (#92), opened from the
 /// chat-info page's Shared card: Photos / Voice / Links as a segmented
@@ -110,8 +118,8 @@ class SharedMediaPage extends ConsumerWidget {
       return InfoScaffold(
         title: 'Choose a photo',
         body: _mediaTab(context, [
-          for (final m in shared.media)
-            if (!m.attachment!.isVideo) m,
+          for (final s in shared.media)
+            if (!s.item.isVideo) s,
         ], empty: 'No photos yet'),
       );
     }
@@ -172,7 +180,7 @@ class SharedMediaPage extends ConsumerWidget {
 
   Widget _mediaTab(
     BuildContext context,
-    List<Msg> media, {
+    List<SharedMedia> media, {
     String empty = 'No photos or videos yet',
   }) {
     if (media.isEmpty) return _emptyTab(context, empty);
@@ -186,7 +194,7 @@ class SharedMediaPage extends ConsumerWidget {
       ),
       itemCount: media.length,
       itemBuilder: (_, i) {
-        final d = media[i].attachment!;
+        final d = media[i].item;
         // The positional key is only for finding a slot in tests; the tile
         // inside is keyed by its message (see [sharedTileKey]).
         return KeyedSubtree(
