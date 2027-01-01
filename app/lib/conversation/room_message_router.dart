@@ -477,6 +477,7 @@ class RoomMessageRouter {
         // Reported by the frame's own handler; here it only has to end.
       }
     }
+    _forgetCatchUp(roomId);
     await purgeRoomLocally(ref, roomId);
     // The purge forgot the published avatar (it may have lived in this
     // room); re-assert the profile so it lands in a room that exists.
@@ -507,7 +508,9 @@ class RoomMessageRouter {
         for (final row in await outbox.pending()) row.roomId,
       };
       for (final id in local) {
-        if (!known.contains(id)) await purgeRoomLocally(ref, id);
+        if (known.contains(id)) continue;
+        _forgetCatchUp(id);
+        await purgeRoomLocally(ref, id);
       }
     } catch (e, st) {
       reportFault(e, st, context: 'room_sweep');
@@ -704,7 +707,7 @@ class RoomMessageRouter {
       // The server has it, so it must never be sent again. Not in turn: behind
       // a long catch-up, a lost connection would send it twice. If the app dies
       // before the message is saved, catching up brings it.
-      final confirmed = _confirmSent(f.roomId, clientMsgId)..ignore();
+      final confirmed = _confirmSent(clientMsgId)..ignore();
       return _inTurn(f.roomId, () async {
         await confirmed;
         await _ingestContent(f);
@@ -729,13 +732,22 @@ class RoomMessageRouter {
     }
   }
 
-  /// My own message came back from the server: it is sent.
-  Future<void> _confirmSent(String roomId, String clientMsgId) async {
-    ref
-        .read(messageStoreProvider(roomId).notifier)
-        .updateStatus(clientMsgId, SendStatus.sent);
+  /// My own message came back from the server: nothing may send it again. Its
+  /// bubble stays as it is until its turn, which gives it its server id:
+  /// "sent" offers Unsend and Edit, and those have to name it.
+  Future<void> _confirmSent(String clientMsgId) async {
+    // First: an upload left behind, with no outbox row, would be queued again.
+    final db = await ref.read(messageDbProvider.future);
+    await db.removeUpload(clientMsgId);
     final outbox = await ref.read(outboxStoreProvider.future);
     await outbox.remove(clientMsgId);
+  }
+
+  /// Everything saved here of [roomId] is about to be wiped, so none of it
+  /// counts as caught up on any more.
+  void _forgetCatchUp(String roomId) {
+    _unsaved.remove(roomId);
+    _caughtUp.remove(roomId);
   }
 
   Future<void> _ingestContent(MessageFrame f) async {

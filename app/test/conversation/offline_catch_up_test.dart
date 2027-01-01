@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:littlelove/attachment/attachment_descriptor.dart';
+import 'package:littlelove/attachment/media_upload.dart';
 import 'package:littlelove/conversation/message_content.dart';
 import 'package:littlelove/conversation/message_db.dart';
 import 'package:littlelove/conversation/message_store.dart';
@@ -26,6 +28,19 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../outbox/memory_outbox_store.dart';
 
 const _room = 'room1';
+
+const _photo = AttachmentDescriptor(
+  blobKey: 'b',
+  contentKeyB64: 'k',
+  nonceB64: 'n',
+  mime: 'image/jpeg',
+  filename: 'a.jpg',
+  size: 1,
+  width: 1,
+  height: 1,
+  durationMs: null,
+  thumbB64: '',
+);
 
 class _FakeConn implements LiveConnection {
   final _ctl = StreamController<RoomServerFrame>.broadcast();
@@ -462,6 +477,15 @@ void main() {
         roomId: _room,
         bodies: const {'court': 'x'},
       );
+      // Left behind if the app died right after queueing a photo.
+      await db.addUpload(
+        MediaUpload(
+          clientMsgId: 'c1',
+          roomId: _room,
+          createdAt: DateTime.utc(2026),
+          items: const [_photo],
+        ),
+      );
       c
           .read(messageStoreProvider(_room).notifier)
           .add(
@@ -488,10 +512,12 @@ void main() {
       await pumpEventQueue();
 
       expect(await outbox.pending(), isEmpty);
+      expect(await db.uploads(), isEmpty);
+      // Not "sent" yet: that offers Unsend and Edit, which need its server id.
       final mine = c
           .read(messageStoreProvider(_room))
           .singleWhere((m) => m.clientMsgId == 'c1');
-      expect(mine.sendStatus, SendStatus.sent);
+      expect(mine.sendStatus, SendStatus.sending);
       gate.complete();
       await settle();
     });
@@ -508,7 +534,7 @@ void main() {
       await settle();
     });
 
-    test('a message already here leaves the typing bubble alone', () async {
+    test('a replayed message leaves the typing bubble alone', () async {
       final (c, conn) = await caughtUp();
       c.read(typingProvider(_room).notifier).setTyping(true);
       conn.emit(await frame('01C', const TextContent('c')));
@@ -557,6 +583,44 @@ void main() {
       await stop;
       router.start();
       expect(await nextAsksFrom(c), '01C');
+    });
+  });
+
+  group('everything is fetched again after', () {
+    Future<void> fetchAll(ProviderContainer c) async {
+      final conn = await connect(c);
+      expect(conn.subscribes.single['since_message_id'], isNull);
+      conn.emit(await frame('01A', const TextContent('a')));
+      conn.emit(await frame('01B', const TextContent('b')));
+      await settle();
+      expect(await savedIds(), ['01A', '01B']);
+    }
+
+    test('signing out', () async {
+      final (c, _) = await caughtUp();
+      await router.stop();
+      await db.clear();
+      router.start();
+      await fetchAll(c);
+    });
+
+    test('the room was missing from the list once', () async {
+      final (c, conn) = await caughtUp();
+      conn.emit(
+        RoomsFrame(
+          rooms: [
+            RoomDetail(
+              roomId: 'other',
+              name: '',
+              members: rooms().rooms.single.members,
+              createdAt: DateTime.utc(2026, 6, 10),
+            ),
+          ],
+        ),
+      );
+      await settle();
+      expect(await savedIds(), isEmpty);
+      await fetchAll(c);
     });
   });
 
