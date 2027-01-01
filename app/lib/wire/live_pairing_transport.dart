@@ -63,8 +63,8 @@ class LivePairingTransport implements PairingTransport {
           _pendingConsume.removeAt(0).complete(frame);
         }
       case RoomErrorFrame():
-        // A refused message, handled by RoomMessageRouter.
-        if (frame.clientMsgId != null) break;
+        // A refused message or upload, handled by whoever sent it.
+        if (frame.clientMsgId != null || frame.requestId != null) break;
         // Other errors carry no correlation id, so we dispatch by fixed queue
         // priority: createInvite first, then consumeInvite. PairingScreen can
         // have both kinds in flight at once (it mints its own invite in

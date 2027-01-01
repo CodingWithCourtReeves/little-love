@@ -1620,7 +1620,7 @@ async fn handle_request_upload(
         }
         Err(e) => {
             warn!("is_member (upload): {e}");
-            send_upload_error(tx, "Internal", request_id);
+            send_upload_error(tx, error_codes::INTERNAL, request_id);
             return;
         }
     }
@@ -1633,7 +1633,7 @@ async fn handle_request_upload(
     let blob_key = Ulid::new().to_string();
     if let Err(e) = insert_attachment(store.pool(), &blob_key, room_id, me.id, byte_size).await {
         error!("insert_attachment: {e}");
-        send_upload_error(tx, "Internal", request_id);
+        send_upload_error(tx, error_codes::INTERNAL, request_id);
         return;
     }
     let url = r2.presign_put(&blob_key, PRESIGN_TTL);

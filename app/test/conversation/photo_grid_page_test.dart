@@ -190,6 +190,27 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('a photo that finishes uploading during a save of them all is '
+      'saved from its new file', (tester) async {
+    late ProviderContainer c;
+    final (container, calls) = await _open(
+      tester,
+      _group(sendStatus: SendStatus.sending, local: {4}),
+      onSave: (d) {
+        if (d.blobKey != 'blob-0') return;
+        c.read(messageStoreProvider('r1').notifier).updateMedia('g1', [
+          for (var i = 0; i < 5; i++) _photo(i),
+        ]);
+      },
+    );
+    c = container;
+    await tester.tap(find.text('Save all'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(calls.saved, [for (var i = 0; i < 5; i++) 'blob-$i']);
+  });
+
   testWidgets('before the server has it there is no reacting or replying, and '
       'a tap on a failed photo sends the group again', (tester) async {
     final (_, calls) = await _open(

@@ -446,6 +446,39 @@ void main() {
     },
   );
 
+  test('deleting a group after some of it went up leaves no file when the '
+      'connection then drops', () async {
+    late ProviderContainer c;
+    bucket.onPut = (_) async {
+      // Everything of the first photo is up: its file has its final name.
+      if (shown(c).single.album.first.isLocal) return null;
+      await db.removeUpload(shown(c).single.id);
+      throw const SocketException('gone');
+    };
+    c = await launch();
+    final up = c.read(mediaUploaderProvider);
+    await up.send(roomId: 'room1', items: [_pick(1), _pick(2)]);
+    await up.idle;
+    expect(files(), isEmpty);
+  });
+
+  test(
+    'deleting a photo just as its upload completes leaves no file',
+    () async {
+      final c = await launch();
+      c.listen(messageStoreProvider('room1'), (_, messages) {
+        final m = messages.singleOrNull;
+        if (m?.attachment?.isLocal ?? true) return;
+        unawaited(db.removeUpload(m!.id));
+      });
+      final up = c.read(mediaUploaderProvider);
+      await up.send(roomId: 'room1', items: [_pick(1)]);
+      await up.idle;
+      expect(await outbox.pending(), isEmpty);
+      expect(files(), isEmpty);
+    },
+  );
+
   test('a launch clears files no upload names any more, and keeps the '
       'rest', () async {
     bucket.onPut = (_) => throw const SocketException('gone');

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -95,6 +97,7 @@ Future<(ProviderContainer, _Calls)> _open(
   WidgetTester tester,
   Msg m, {
   List<String>? saved,
+  void Function(AttachmentDescriptor)? onSave,
 }) async {
   // A phone's shape: three tall photos don't fit the default 800x600.
   tester.view
@@ -113,7 +116,10 @@ Future<(ProviderContainer, _Calls)> _open(
       ),
       hermeticReadStateStore(),
       connectionUpProvider.overrideWithValue(true),
-      mediaSaverProvider.overrideWithValue((d) async => saved?.add(d.blobKey)),
+      mediaSaverProvider.overrideWithValue((d) async {
+        onSave?.call(d);
+        saved?.add(d.blobKey);
+      }),
     ],
   );
   addTearDown(c.dispose);
@@ -219,6 +225,56 @@ void main() {
     await tester.pump();
     expect(saved, ['blob-0', 'blob-1', 'blob-2']);
     await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('saving a group again after it stopped partway saves only the '
+      'rest', (tester) async {
+    final saved = <String>[];
+    var full = true;
+    await _open(
+      tester,
+      _group(3, caption: 'the lake'),
+      saved: saved,
+      onSave: (d) {
+        if (full && d.blobKey == 'blob-2') {
+          throw const FileSystemException('full');
+        }
+      },
+    );
+    Future<void> save() async {
+      await tester.longPress(find.text('the lake'));
+      await _settle(tester);
+      await tester.tap(find.text('Save 3 photos'));
+      await _settle(tester);
+    }
+
+    await save();
+    expect(find.text("Saved 2 of 3. Couldn't save the rest."), findsOneWidget);
+    full = false;
+    await save();
+    expect(saved, ['blob-0', 'blob-1', 'blob-2']);
+    await save();
+    expect(saved, hasLength(6), reason: 'all saved: a new save starts over');
+    await tester.pump(const Duration(seconds: 3));
+    await _settle(tester);
+  });
+
+  testWidgets('a photo that finishes uploading while its menu is open saves '
+      'from its new file', (tester) async {
+    final saved = <String>[];
+    final m = _group(1, sendStatus: SendStatus.sending, local: {0});
+    final (c, _) = await _open(tester, m, saved: saved);
+    await tester.longPress(_photoAt(0));
+    await _settle(tester);
+    c.read(messageStoreProvider('r1').notifier).updateMedia('g1', [
+      _photo('blob-0', width: 1200, height: 700),
+    ]);
+    await tester.pump();
+    await tester.tap(find.text('Save to Photos'));
+    await _settle(tester);
+    expect(saved, ['blob-0']);
+    await tester.pump(const Duration(seconds: 3));
+    await _settle(tester);
   });
 
   testWidgets('each photo says which one it is', (tester) async {

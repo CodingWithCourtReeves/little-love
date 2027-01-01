@@ -82,7 +82,7 @@ class _PhotoViewerState extends ConsumerState<PhotoViewer> {
 
   Future<void> _save(AttachmentDescriptor item) async {
     setState(() => _saving = true);
-    await saveMedia(context, ref.read(mediaSaverProvider), [item]);
+    await saveMedia(context, ref.read(mediaSaverProvider), 1, (_) => item);
     if (mounted) setState(() => _saving = false);
   }
 

@@ -1238,8 +1238,15 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     ReplyRef? replyTo,
   ) async {
     if (await sending || !mounted) return;
-    if (_controller.text.isNotEmpty || _editingId != null) return;
-    _controller.text = caption;
+    if (_editingId != null) {
+      // The composer shows the message being edited; this is what ending the
+      // edit puts back.
+      if (_textBeforeEdit.isNotEmpty) return;
+      _textBeforeEdit = caption;
+    } else {
+      if (_controller.text.isNotEmpty) return;
+      _controller.text = caption;
+    }
     setState(() => _replyDraft ??= replyTo);
     _saveDraftSoon();
   }
@@ -1437,6 +1444,34 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
   /// Long-press a bubble → floating context menu anchored at the press: a
   /// quick-reaction bar (when reactions are enabled) plus Copy/Delete actions.
   ///
+  /// How many photos of a group are saved already, for groups whose save
+  /// stopped partway (keyed `clientMsgId ?? id`). Saving again carries on there.
+  final Map<String, int> _savedOfGroup = {};
+
+  /// Save [photo] of [m], or the whole group when null.
+  Future<void> _saveMedia(Msg m, int? photo) async {
+    final key = m.clientMsgId ?? m.id;
+    final start = photo ?? _savedOfGroup[key] ?? 0;
+    final count = photo == null ? m.media.length - start : 1;
+    final saved = await saveMedia(
+      context,
+      ref.read(mediaSaverProvider),
+      count,
+      (n) => mounted
+          ? m
+                .liveIn(ref.read(messageStoreProvider(widget.roomId)))
+                ?.media
+                .elementAtOrNull(start + n)
+          : null,
+    );
+    if (photo != null) return;
+    if (saved == count) {
+      _savedOfGroup.remove(key);
+    } else {
+      _savedOfGroup[key] = start + saved;
+    }
+  }
+
   /// [photo] is the one pressed in a group; [whole] means the group itself was
   /// (its caption).
   void _showReactionBar(
@@ -1505,9 +1540,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         onSaveMedia: isMedia
             ? () {
                 _dismissReactionBar();
-                unawaited(
-                  saveMedia(context, ref.read(mediaSaverProvider), saves),
-                );
+                unawaited(_saveMedia(m, whole || _isPile(m) ? null : photo));
               }
             : null,
         // Deletes get a firmer buzz than the light tap on reply/react: they
@@ -3320,7 +3353,12 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         child: const SizedBox(
           width: 44,
           height: 44,
-          child: Icon(Icons.arrow_upward, color: Colors.white, size: 22),
+          child: Icon(
+            Icons.arrow_upward,
+            color: Colors.white,
+            size: 22,
+            semanticLabel: 'Send',
+          ),
         ),
       ),
     );

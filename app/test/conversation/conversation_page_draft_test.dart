@@ -101,7 +101,7 @@ void main() {
     void Function(String id, String text)? onEdit,
     List<StagedAttachment> pick = const [],
     List<String>? sentMedia,
-    bool mediaSends = true,
+    FutureOr<bool> mediaSends = true,
   }) async {
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -493,6 +493,42 @@ void main() {
     expect(composerText(tester), 'look!');
     await tester.pump(DraftAutosave.defaultDelay * 2);
     expect((await db.draftFor('r1'))!.text, 'look!');
+  });
+
+  testWidgets('a caption that comes back during an edit waits until the edit '
+      'ends', (tester) async {
+    final db = await freshDb();
+    final c = containerFor(db);
+    c.read(messageStoreProvider('r1').notifier).add(mine('srv-1', 'typo', 0));
+    final sends = Completer<bool>();
+    await openRoom(
+      tester,
+      c,
+      pick: [_video('broken.mp4')],
+      mediaSends: sends.future,
+    );
+    await tester.tap(find.byKey(const Key('composer-attach')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('composer')), 'look!');
+    await tester.tap(find.byKey(const Key('composer-send')));
+    await tester.pumpAndSettle();
+    await startEditing(tester, 'typo');
+    sends.complete(false);
+    await tester.pumpAndSettle();
+    expect(composerText(tester), 'typo');
+    await tester.tap(find.byKey(const Key('edit-cancel')));
+    await tester.pumpAndSettle();
+    expect(composerText(tester), 'look!');
+  });
+
+  testWidgets('VoiceOver can name the send button', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final c = containerFor(await freshDb());
+    await openRoom(tester, c);
+    await tester.enterText(find.byKey(const Key('composer')), 'hi');
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('Send'), findsOneWidget);
+    semantics.dispose();
   });
 
   testWidgets('online, staged media sends and the tray clears', (tester) async {

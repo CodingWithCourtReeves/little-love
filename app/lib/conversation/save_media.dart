@@ -15,6 +15,8 @@ final mediaSaverProvider = Provider<MediaSaver>(
   (ref) => (item) async {
     var file = await cachedMediaFile(item);
     if (!await file.exists()) {
+      // Only this phone has it, so there is nothing to download.
+      if (item.isLocal) throw StateError('the file is gone');
       final conn = ref.read(liveConnectionProvider).valueOrNull;
       if (conn == null) throw StateError('no connection');
       file = await fetchAndDecrypt(conn: conn, descriptor: item);
@@ -23,17 +25,23 @@ final mediaSaverProvider = Provider<MediaSaver>(
   },
 );
 
-/// Save [items] in order and say how it went. Stops at the first that fails.
-/// Returns how many were saved, so trying again can start after those: a photo
-/// saved twice is in the library twice.
+/// Save [count] photos in order and say how it went. Stops at the first that
+/// fails. Returns how many were saved, so trying again can start after those: a
+/// photo saved twice is in the library twice.
+///
+/// [itemAt] is asked just before each one is saved, because an upload that
+/// finishes meanwhile renames the file. Null means the message is gone.
 Future<int> saveMedia(
   BuildContext context,
   MediaSaver save,
-  List<AttachmentDescriptor> items,
+  int count,
+  AttachmentDescriptor? Function(int) itemAt,
 ) async {
   var saved = 0;
   try {
-    for (final item in items) {
+    while (saved < count) {
+      final item = itemAt(saved);
+      if (item == null) throw StateError('the message is gone');
       await save(item);
       saved++;
     }
@@ -50,7 +58,7 @@ Future<int> saveMedia(
               ? 'Allow Little Love to add photos in iOS Settings, then try '
                     'again.'
               : saved > 0
-              ? "Saved $saved of ${items.length}. Couldn't save the rest."
+              ? "Saved $saved of $count. Couldn't save the rest."
               : "Couldn't save to Photos.",
         ),
       ),

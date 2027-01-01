@@ -326,12 +326,6 @@ class MediaUploader {
         await _process(db, next);
         _backoff = _firstBackoff;
       } on UploadInterrupted {
-        // Deleted while it ran: [cancel] may have been before a preview file
-        // was written.
-        if (!_stopped && await _find(db, next.clientMsgId) == null) {
-          await _deleteFiles(next.items);
-          continue;
-        }
         // No use trying the others now. A reconnect kicks this again; the
         // timer covers a bucket that is unreachable while the server isn't.
         if (_stopped) return;
@@ -356,11 +350,21 @@ class MediaUploader {
     for (var i = 0; i < current.items.length; i++) {
       final before = current.items[i];
       if (!before.isLocal) continue;
-      final after = await _uploadWithRetries(
-        current.roomId,
-        before,
-        alone: current.items.length == 1,
-      );
+      final AttachmentDescriptor? after;
+      try {
+        after = await _uploadWithRetries(
+          current.roomId,
+          before,
+          alone: current.items.length == 1,
+        );
+      } on UploadInterrupted {
+        // Deleted while it ran: [cancel] may have been before a preview file
+        // was written, or known the finished ones only by their old names.
+        if (!_stopped && await _find(db, id) == null) {
+          return _discard(upload, current);
+        }
+        rethrow;
+      }
       if (_stopped) return;
       if (after == null) continue;
       current = current.copyWith(items: [...current.items]..[i] = after);
@@ -396,7 +400,10 @@ class MediaUploader {
       cache: _ref.read(roomKeyCacheProvider),
       clientMsgId: upload.clientMsgId,
     );
-    if (_stopped || !await db.updateUpload(upload)) return;
+    if (_stopped) return;
+    // Deleted just now. [cancel] may have known the files only by the names
+    // they had before they were uploaded.
+    if (!await db.updateUpload(upload)) return _deleteFiles(upload.items);
     await outbox.enqueue(
       clientMsgId: upload.clientMsgId,
       roomId: upload.roomId,
@@ -406,7 +413,7 @@ class MediaUploader {
     // Removed by someone else in the meantime: it was cancelled just now.
     if (!await db.removeUpload(upload.clientMsgId)) {
       await outbox.remove(upload.clientMsgId);
-      return;
+      return _deleteFiles(upload.items);
     }
     await _ref.read(outboxDrainProvider).kick();
   }

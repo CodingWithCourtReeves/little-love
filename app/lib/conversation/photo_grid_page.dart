@@ -90,13 +90,21 @@ class _PhotoGridPageState extends ConsumerState<PhotoGridPage> {
     setState(() => _selected!.remove(i) || _selected!.add(i));
   }
 
-  /// Save these of [items]. If it stops partway, the rest stay selected, so
+  /// Save these photos. If it stops partway, the rest stay selected, so
   /// trying again doesn't save the first ones twice.
-  Future<void> _save(List<AttachmentDescriptor> items, List<int> which) async {
+  Future<void> _save(List<int> which) async {
     setState(() => _saving = true);
-    final saved = await saveMedia(context, ref.read(mediaSaverProvider), [
-      for (final i in which) items[i],
-    ]);
+    final saved = await saveMedia(
+      context,
+      ref.read(mediaSaverProvider),
+      which.length,
+      (n) => mounted
+          ? widget.msg
+                .liveIn(ref.read(messageStoreProvider(widget.roomId)))
+                ?.media
+                .elementAtOrNull(which[n])
+          : null,
+    );
     if (!mounted) return;
     setState(() {
       _saving = false;
@@ -148,7 +156,7 @@ class _PhotoGridPageState extends ConsumerState<PhotoGridPage> {
             : null,
         onSaveMedia: () {
           _closeMenu();
-          unawaited(_save(m.media, [i]));
+          unawaited(_save([i]));
         },
         onDismiss: _closeMenu,
       ),
@@ -248,7 +256,7 @@ class _PhotoGridPageState extends ConsumerState<PhotoGridPage> {
                     onTap: _saving || (selected != null && picked.isEmpty)
                         ? null
                         : () => unawaited(
-                            _save(items, [
+                            _save([
                               for (var i = 0; i < items.length; i++)
                                 if (selected == null || picked.contains(i)) i,
                             ]),

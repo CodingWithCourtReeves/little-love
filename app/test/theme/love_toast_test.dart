@@ -33,4 +33,26 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Copied'), findsNothing);
   });
+
+  testWidgets('the message has no debug underline over a page without a '
+      'Material', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => GestureDetector(
+            onTap: () => showLoveToast(context, 'Saved'),
+            child: const SizedBox.expand(child: Text('go')),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('go'));
+    await tester.pump();
+    final text = tester.widget<RichText>(
+      find.descendant(of: find.text('Saved'), matching: find.byType(RichText)),
+    );
+    expect(text.text.style?.decoration, isNot(TextDecoration.underline));
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+  });
 }
