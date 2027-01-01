@@ -3,16 +3,22 @@
 # (court + kaitlyn) against a LOCAL backend, for cross-"device" chat testing
 # (e.g. message-edit round-trips) without the physical phones.
 #
-#   ./scripts/sim-couple.sh            # iPhone 17 = court, iPhone 17 Pro = kaitlyn
+#   ./scripts/sim-couple.sh                 # iPhone 17 = court, iPhone 17 Pro = kaitlyn
+#   ./scripts/sim-couple.sh --only court    # just one side, when the Mac is short of memory
 #   COURT_SIM="iPhone 17" KAITLYN_SIM="iPhone Air" ./scripts/sim-couple.sh
-#   ./scripts/sim-couple.sh down       # stop the local api (leaves docker up)
+#   ./scripts/sim-couple.sh load            # how busy the Mac is, and whether there's room
+#   ./scripts/sim-couple.sh down            # stop the api and the simulators this booted
+#                                           # (dev-down.sh also stops the containers)
 #
 # What it does: postgres+minio (docker) → api (cargo run, localhost, auto-migrates)
 # → seed_couple (dev-only, feature-gated) creates+pairs the couple+room → build the
-# app once → install on both sims and launch each with its seeded identity (passed
-# at runtime via SIMCTL_CHILD_* env, so one build serves both).
+# app once per partner → install, turn the app lock off, and launch.
 #
-# Calling/video/push don't work on the simulator; this is for text chat. The seed
+# Two simulators are allowed for this app, but the Mac has 16 GB and runs CI too. So before
+# each build and boot it checks the memory, the load and CI, and waits up to WAIT_MINUTES
+# (10) for room. It never touches another worktree's server or containers.
+#
+# Calling/video/push don't work on the simulator; this is for text chat and photos. The seed
 # tool is gated behind the `dev-seed` cargo feature and refuses non-localhost DBs,
 # so nothing here is reachable in production.
 set -euo pipefail
@@ -22,30 +28,46 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
 # shellcheck source=dev-env.sh
 source "$SCRIPT_DIR/dev-env.sh"
+# shellcheck source=dev-lib.sh
+source "$SCRIPT_DIR/dev-lib.sh"
 
 RUN_DIR="$ROOT_DIR/.dev"
 mkdir -p "$RUN_DIR"
 SERVER_LOG="$RUN_DIR/sim-server.log"
-PIDS_FILE="$RUN_DIR/sim-couple.pids"
+BOOTED_FILE="$RUN_DIR/booted-sims" # dev-down.sh reads it too
 FIXTURE="$ROOT_DIR/scripts/dev-couple.json"
 
 COURT_SIM="${COURT_SIM:-iPhone 17}"
 KAITLYN_SIM="${KAITLYN_SIM:-iPhone 17 Pro}"
 SERVER_URL="http://127.0.0.1:${API_PORT}"
+# 9000/9001 belong to dev-phones.sh, whose tunnel always points there. A port per worktree
+# lets this run beside another worktree's stack.
+export MINIO_PORT=$((API_PORT - 7707 + 9100))
+export MINIO_CONSOLE_PORT=$((API_PORT - 7707 + 9200))
 
-stop_all() {
-  echo "▶ stopping local api…"
-  [[ -f "$PIDS_FILE" ]] && while read -r pid; do kill "$pid" 2>/dev/null || true; done < "$PIDS_FILE"
-  rm -f "$PIDS_FILE"
-  # The cargo-run wrapper spawns the actual server as a child; sweep it too.
-  pkill -f "target/debug/littlelove-api" 2>/dev/null || true
-  echo "  (postgres + minio + simulators left running)"
-}
-
-if [[ "${1:-}" == "down" ]]; then
-  stop_all
-  exit 0
-fi
+ONLY=""
+case "${1:-}" in
+  "") ;;
+  down)
+    stop_own_processes "$ROOT_DIR"
+    stop_own_simulators "$ROOT_DIR"
+    echo "▶ stopped the api and the simulators this script booted"
+    echo "  (postgres + minio left running; ./scripts/dev-down.sh stops them too)"
+    exit 0
+    ;;
+  load)
+    mac_status
+    why="$(mac_too_busy)"
+    if [[ -n "$why" ]]; then echo "no room for another simulator: $why"; exit 1; fi
+    echo "room for another simulator"
+    exit 0
+    ;;
+  --only)
+    ONLY="${2:-}"
+    if [[ "$ONLY" != court && "$ONLY" != kaitlyn ]]; then echo "usage: $0 --only court|kaitlyn" >&2; exit 2; fi
+    ;;
+  *) echo "usage: $0 [--only court|kaitlyn | load | down]" >&2; exit 2 ;;
+esac
 
 if [[ "$COURT_SIM" == "$KAITLYN_SIM" ]]; then
   echo "✗ COURT_SIM and KAITLYN_SIM must be different devices (got '$COURT_SIM')." >&2
@@ -83,25 +105,25 @@ PY
 COURT_UDID="$(udid_for "$COURT_SIM")" || { echo "✗ no available simulator named '$COURT_SIM'" >&2; exit 1; }
 KAITLYN_UDID="$(udid_for "$KAITLYN_SIM")" || { echo "✗ no available simulator named '$KAITLYN_SIM'" >&2; exit 1; }
 
-# Kill any api left running by a prior run (it holds API_PORT); otherwise the
-# fresh cargo run can't bind and the health check times out.
-if [[ -f "$PIDS_FILE" ]]; then
-  while read -r pid; do kill "$pid" 2>/dev/null || true; done < "$PIDS_FILE"
+echo "▶ $(mac_status)"
+if ! docker_answers; then
+  echo "✗ Docker isn't answering. Start or restart Docker Desktop, then run this again." >&2
+  exit 1
 fi
-pkill -f "target/debug/littlelove-api" 2>/dev/null || true
+
+# An api left running by a prior run holds API_PORT.
+stop_own_processes "$ROOT_DIR"
 
 echo "▶ 1/5 postgres + minio (docker)…"
 docker compose -f docker-compose.yml -f docker-compose.minio.yml up -d postgres minio minio-init >/dev/null
 
 echo "▶ 2/5 api server (cargo run → ${SERVER_URL}, auto-migrates)…"
-: > "$PIDS_FILE"
 PORT="$API_PORT" \
 DATABASE_URL="$DATABASE_URL" \
 R2_ACCOUNT_ID=local R2_BUCKET=littlelove-media \
 R2_ACCESS_KEY_ID=littlelove R2_SECRET_ACCESS_KEY=devsecret123 \
-R2_ENDPOINT="http://127.0.0.1:9000" \
+R2_ENDPOINT="http://127.0.0.1:${MINIO_PORT}" \
   nohup cargo run -p littlelove-api > "$SERVER_LOG" 2>&1 &
-echo "$!" >> "$PIDS_FILE"
 
 echo -n "   waiting for api health"
 for _ in $(seq 1 90); do
@@ -110,7 +132,7 @@ for _ in $(seq 1 90); do
 done
 echo
 if ! curl -s -o /dev/null -w '%{http_code}' "$SERVER_URL/health" 2>/dev/null | grep -q 200; then
-  echo "✗ api did not become healthy. Log tail:" >&2; tail -30 "$SERVER_LOG" >&2; stop_all; exit 1
+  echo "✗ api did not become healthy. Log tail:" >&2; tail -30 "$SERVER_LOG" >&2; stop_own_processes "$ROOT_DIR"; exit 1
 fi
 
 echo "▶ 3/5 seed + pair the couple (dev-only)…"
@@ -124,35 +146,58 @@ echo "▶ 4/5 build + install per partner…"
 APP="$ROOT_DIR/app/build/ios/iphonesimulator/Runner.app"
 open -a Simulator
 
+booted() { [[ "$(xcrun simctl list devices booted)" == *"$1"* ]]; }
+
+boot() { # $1 = udid  $2 = display name
+  if booted "$1"; then return; fi
+  wait_for_room "boot $2"
+  # Before the boot, so a run that is killed halfway still gets it shut down.
+  echo "$1" >> "$BOOTED_FILE"
+  # A second simulator sometimes refuses its first boot with "Invalid argument", then boots
+  # fine. And bootstatus can hang on one that did boot, hence the limits.
+  for _ in 1 2 3; do
+    with_limit 120 xcrun simctl boot "$1" 2>/dev/null || true
+    if booted "$1"; then break; fi
+    sleep 5
+  done
+  with_limit 180 xcrun simctl bootstatus "$1" >/dev/null 2>&1 || true
+  if ! booted "$1"; then echo "✗ $2 didn't boot." >&2; exit 1; fi
+}
+
 build_install_launch() { # $1 = udid  $2 = display name  $3 = court|kaitlyn
   local udid="$1" name="$2" user="$3"
+  wait_for_room "build for $name"
   echo "   • building @$user → $name"
   ( cd app && flutter build ios --debug --simulator \
       --dart-define=LLOVE_SERVER="$SERVER_URL" \
       --dart-define=LLOVE_DEV_USERNAME="$user" \
       --dart-define=LLOVE_DEV_PHRASE="$(phrase_for "$user")" )
-  local bundle
+  local bundle container
   bundle="$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")"
-  xcrun simctl boot "$udid" 2>/dev/null || true
-  xcrun simctl bootstatus "$udid" >/dev/null 2>&1 || true
+  boot "$udid" "$name"
   xcrun simctl install "$udid" "$APP"
+  # The app lock is on by default and asks for a passcode the simulator doesn't have. Its
+  # setting lives in the app's own container, which `defaults write <bundle id>` misses.
+  container="$(xcrun simctl get_app_container "$udid" "$bundle" data)"
+  xcrun simctl spawn "$udid" defaults write \
+    "$container/Library/Preferences/$bundle" flutter.appLock.enabled -bool false
   xcrun simctl launch --terminate-running-process "$udid" "$bundle" >/dev/null
   echo "     installed + launched on $name"
 }
 
-echo "▶ 5/5 launch both simulators…"
-build_install_launch "$COURT_UDID" "$COURT_SIM" court
-build_install_launch "$KAITLYN_UDID" "$KAITLYN_SIM" kaitlyn
+echo "▶ 5/5 launch…"
+if [[ "$ONLY" != kaitlyn ]]; then build_install_launch "$COURT_UDID" "$COURT_SIM" court; fi
+if [[ "$ONLY" != court ]]; then build_install_launch "$KAITLYN_UDID" "$KAITLYN_SIM" kaitlyn; fi
 
 cat <<EOF
 
-▶ ready.
+▶ ready. $(mac_status)
   api:      $SERVER_URL   (log: $SERVER_LOG)
-  court:    $COURT_SIM
-  kaitlyn:  $KAITLYN_SIM
+  court:    $COURT_SIM ($COURT_UDID)
+  kaitlyn:  $KAITLYN_SIM ($KAITLYN_UDID)
   Both are signed in and paired. Send a message on one, edit it, watch it update
   on the other (with the "edited" marker).
 
   Re-launch after a code change: re-run this script (identities persist per sim).
-  Stop the api:  ./scripts/sim-couple.sh down
+  When you're done: ./scripts/dev-down.sh stops the api, simulators and containers.
 EOF

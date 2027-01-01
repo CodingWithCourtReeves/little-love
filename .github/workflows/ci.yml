@@ -34,8 +34,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Start Postgres
+        # -v on every `docker rm`: without it each run leaves its database behind, unnamed.
         run: |
-          docker rm -f ci-postgres 2>/dev/null || true
+          docker rm -f -v ci-postgres 2>/dev/null || true
           docker run -d --name ci-postgres \
             -e POSTGRES_USER=littlelove -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=littlelove \
             -p 55433:5432 postgres:16-alpine
@@ -60,7 +61,16 @@ jobs:
         run: cargo test --workspace
       - name: Stop Postgres
         if: always()
-        run: docker rm -f ci-postgres || true
+        run: docker rm -f -v ci-postgres || true
+
+  scripts:
+    # Public-repo safety: skip fork PRs (see note on the `rust` job).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Needs macOS tools. Docker and the simulators are fakes, so nothing real is touched.
+    runs-on: [self-hosted, macOS]
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/test/dev_down_test.sh
 
   flutter:
     # Public-repo safety: skip fork PRs (see note on the `rust` job).

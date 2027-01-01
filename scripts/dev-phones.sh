@@ -19,6 +19,8 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
 # shellcheck source=dev-env.sh
 source "$SCRIPT_DIR/dev-env.sh"
+# shellcheck source=dev-lib.sh
+source "$SCRIPT_DIR/dev-lib.sh"
 
 # Optional local secrets (APNs push key, etc.) — gitignored, loaded if present.
 # Absent → server runs with push disabled, exactly as before.
@@ -35,13 +37,10 @@ RUN_DIR="$ROOT_DIR/.dev"
 mkdir -p "$RUN_DIR"
 NGROK_LOG="$RUN_DIR/ngrok.log"
 SERVER_LOG="$RUN_DIR/server.log"
-PIDS_FILE="$RUN_DIR/dev-phones.pids"
 
 stop_all() {
   echo "▶ stopping ngrok + server…"
-  [[ -f "$PIDS_FILE" ]] && while read -r pid; do kill "$pid" 2>/dev/null || true; done < "$PIDS_FILE"
-  rm -f "$PIDS_FILE"
-  pkill -f "ngrok start llove-" 2>/dev/null || true
+  stop_own_processes "$ROOT_DIR"
   echo "  (postgres + minio left running; ./scripts/dev-down.sh to stop them)"
 }
 
@@ -63,7 +62,6 @@ echo "▶ 2/4 ngrok tunnels (llove-api:${API_LOCAL_PORT}, llove-minio:9000)…"
 pkill -f "ngrok start llove-" 2>/dev/null || true
 nohup ngrok start llove-api llove-minio \
   --config ngrok.yml --config "$GLOBAL_NGROK" --log=stdout > "$NGROK_LOG" 2>&1 &
-echo "$!" > "$PIDS_FILE"
 
 echo -n "   waiting for tunnels"
 API_URL=""; MINIO_URL=""
@@ -93,7 +91,6 @@ R2_ACCOUNT_ID=local R2_BUCKET=littlelove-media \
 R2_ACCESS_KEY_ID=littlelove R2_SECRET_ACCESS_KEY=devsecret123 \
 R2_ENDPOINT="$MINIO_URL" \
   nohup cargo run -p littlelove-api > "$SERVER_LOG" 2>&1 &
-echo "$!" >> "$PIDS_FILE"
 
 echo -n "   waiting for server health"
 for _ in $(seq 1 60); do
