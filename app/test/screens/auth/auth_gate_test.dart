@@ -199,6 +199,7 @@ void main() {
     final store = _StubStore(acc);
     final keystore = InMemoryKeystore();
     await keystore.write('llove.master.court', 'seed');
+    final wiping = Completer<void>();
 
     await tester.pumpWidget(
       ProviderScope(
@@ -215,7 +216,7 @@ void main() {
           pairingTransportProvider.overrideWithValue(_FakeTransport()),
           inboxSyncedProvider.overrideWith((ref) => true),
           // Real file I/O never completes in the fake-async zone.
-          attachmentCacheWipeProvider.overrideWithValue(() async {}),
+          attachmentCacheWipeProvider.overrideWithValue(() => wiping.future),
           // No platform to unregister from.
           pushUnregisterProvider.overrideWithValue(() async {}),
         ],
@@ -234,6 +235,14 @@ void main() {
     await tester.tap(signOutBtn);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('confirm-signout')));
+    await tester.pumpAndSettle();
+
+    // Until it's done there is no going back, where a chat could be opened and
+    // left on screen for the next account.
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('Profile'), findsOneWidget);
+    wiping.complete();
     await tester.pumpAndSettle();
 
     // The local identity is gone...

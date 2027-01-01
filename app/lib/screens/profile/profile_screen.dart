@@ -38,6 +38,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   // account updates externally without clobbering an in-progress edit.
   String _seededName = '';
   bool _busy = false;
+  bool _signingOut = false;
 
   @override
   void dispose() {
@@ -48,30 +49,35 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   @override
   Widget build(BuildContext context) {
     final accountAsync = ref.watch(accountProvider);
-    return Scaffold(
-      backgroundColor: context.palette.bgCanvas,
-      appBar: AppBar(
-        backgroundColor: context.palette.bgSurface,
-        elevation: 0,
-        title: const Text('Profile'),
-      ),
-      body: accountAsync.when(
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error: (_, _) => const Center(child: Text('Could not load profile.')),
-        data: (account) {
-          if (account == null) {
-            return const Center(child: Text('No account on this device.'));
-          }
-          final loaded = account.displayName ?? '';
-          // Reseed only when the field hasn't been touched since our last seed,
-          // so an external account update is reflected but an in-progress edit
-          // is never clobbered.
-          if (_nameCtl.text == _seededName && _nameCtl.text != loaded) {
-            _nameCtl.text = loaded;
-          }
-          _seededName = loaded;
-          return _content(account);
-        },
+    // No leaving in the middle of a sign-out: a chat opened then would stay on
+    // screen, over the signup screen, for whoever comes next.
+    return PopScope(
+      canPop: !_signingOut,
+      child: Scaffold(
+        backgroundColor: context.palette.bgCanvas,
+        appBar: AppBar(
+          backgroundColor: context.palette.bgSurface,
+          elevation: 0,
+          title: const Text('Profile'),
+        ),
+        body: accountAsync.when(
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (_, _) => const Center(child: Text('Could not load profile.')),
+          data: (account) {
+            if (account == null) {
+              return const Center(child: Text('No account on this device.'));
+            }
+            final loaded = account.displayName ?? '';
+            // Reseed only when the field hasn't been touched since our last seed,
+            // so an external account update is reflected but an in-progress edit
+            // is never clobbered.
+            if (_nameCtl.text == _seededName && _nameCtl.text != loaded) {
+              _nameCtl.text = loaded;
+            }
+            _seededName = loaded;
+            return _content(account);
+          },
+        ),
       ),
     );
   }
@@ -172,7 +178,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               const Divider(height: 32),
               TextButton(
                 key: const Key('profile-sign-out'),
-                onPressed: _busy ? null : _confirmSignOut,
+                onPressed: _busy || _signingOut ? null : _confirmSignOut,
                 style: TextButton.styleFrom(foregroundColor: Colors.red),
                 child: const Align(
                   alignment: Alignment.centerLeft,
@@ -340,11 +346,17 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
         ],
       ),
     );
-    if (confirmed != true) return;
-    await signOut(ref);
-    // Leave the (now identity-less) profile screen so AuthGate's signup screen,
-    // rebuilt underneath, is revealed.
-    if (mounted) Navigator.of(context).maybePop();
+    if (confirmed != true || !mounted) return;
+    final navigator = Navigator.of(context);
+    setState(() => _signingOut = true);
+    try {
+      await signOut(ref);
+    } finally {
+      if (mounted) setState(() => _signingOut = false);
+    }
+    // Leave the (now identity-less) profile screen, and anything opened over it,
+    // so AuthGate's signup screen, rebuilt underneath, is revealed.
+    navigator.popUntil((route) => route.isFirst);
   }
 
   void _toast(String message) {
