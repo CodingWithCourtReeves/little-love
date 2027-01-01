@@ -241,6 +241,20 @@ void main() {
       expect(push.calls, ['clear a', 'clear a']);
     });
 
+    test('a read still waiting to be confirmed never clears the '
+        'notification of something newer', () async {
+      final (c, push) = await synced();
+      c.read(readReportProvider.notifier)
+        ..received('a', '01JA')
+        ..report('a');
+      // The server hasn't confirmed it, and counts one that came after.
+      c.read(serverUnreadProvider.notifier)
+        ..set('a', 1)
+        ..set('b', 0);
+      await c.pump();
+      expect(push.calls.last, 'keep [a] of [a, b]');
+    });
+
     test('a deleted chat loses its notifications', () async {
       final (c, push) = await synced();
       c.read(serverUnreadProvider.notifier)

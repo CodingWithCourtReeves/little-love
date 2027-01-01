@@ -2708,6 +2708,16 @@ void main() {
 
       container.read(lookingProvider.notifier).set(true);
       await pumpUntil(() => _sentOfKind(conn, 'MarkRead').isNotEmpty);
+      final db = await container.read(messageDbProvider.future);
+      await dbSettledAt(db, 'room1', 'm1');
+    });
+
+    test('a lost connection makes every count old', () async {
+      final (container, conn, _, _) = await setup(roomName: 'Date ideas');
+      conn.emit(const UnreadFrame(roomId: 'room1', count: 1));
+      await pumpUntil(() => container.read(freshUnreadProvider).isNotEmpty);
+      container.read(roomMessageRouterProvider).attach(null);
+      expect(container.read(freshUnreadProvider), isEmpty);
     });
 
     test(

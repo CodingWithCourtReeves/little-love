@@ -5,6 +5,7 @@ import '../identity/providers.dart';
 import '../inbox/active_room_provider.dart';
 import '../inbox/inbox_state.dart';
 import '../inbox/read_state_provider.dart';
+import '../inbox/server_unread.dart';
 import 'push_registration.dart';
 
 /// One-time push wiring, run after the inbox has a partner room. Requests
@@ -95,12 +96,13 @@ final badgeSyncProvider = Provider.family<void, String>((ref, selfUsername) {
   if (count == null) return;
   push.setBadge(count);
   final rooms = [for (final r in ref.watch(inboxStateProvider).rooms) r.roomId];
+  // The server's own counts, not what the list shows: that is 0 while a read
+  // waits to be confirmed, even if something newer came after it.
+  final counts = ref.watch(serverUnreadProvider);
   push.keepOnlyUnread(
     unread: [
       for (final id in rooms)
-        if (ref.watch(roomUnreadCountProvider((me: selfUsername, roomId: id))) >
-            0)
-          id,
+        if ((counts[id] ?? 0) > 0) id,
     ],
     rooms: rooms,
   );

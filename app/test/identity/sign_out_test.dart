@@ -21,7 +21,9 @@ import 'package:littlelove/identity/account_local.dart';
 import 'package:littlelove/identity/keystore.dart';
 import 'package:littlelove/identity/providers.dart';
 import 'package:littlelove/identity/sign_out.dart';
+import 'package:littlelove/inbox/read_report.dart';
 import 'package:littlelove/inbox/read_state_store.dart';
+import 'package:littlelove/inbox/server_unread.dart';
 import 'package:littlelove/outbox/outbox_store.dart';
 import 'package:littlelove/push/push_bootstrap.dart';
 import 'package:littlelove/push/push_registration.dart';
@@ -43,6 +45,12 @@ class _NoopAccountStore extends AccountLocalStore {
   Future<LocalAccount?> load() async => null;
   @override
   Future<void> delete() async {}
+}
+
+/// An account file that can't be deleted.
+class _StuckAccountStore extends _NoopAccountStore {
+  @override
+  Future<void> delete() async => throw const FileSystemException('stuck');
 }
 
 class _NoopReadStateStore extends ReadStateStore {
@@ -302,6 +310,65 @@ void main() {
       'unregister',
       'requestPermission',
     ]);
+  });
+
+  testWidgets('a sign-out that fails leaves notifications working', (t) async {
+    final push = FakePushService();
+    final ref = await _mountRef(t, [
+      ...baseOverrides(
+        _GatedOutbox(Future<void>.value()),
+        _FakeMessageDb(),
+        realPush: true,
+      ),
+      accountLocalStoreProvider.overrideWithValue(_StuckAccountStore()),
+      accountProvider.overrideWith(
+        (_) async => LocalAccount(
+          username: 'court',
+          ed25519PubBase64: '',
+          x25519PubBase64: '',
+          createdAt: DateTime.utc(2026),
+        ),
+      ),
+      pushServiceProvider.overrideWithValue(push),
+      deviceIdStoreProvider.overrideWithValue(MemoryDeviceIds()),
+      liveConnectionProvider.overrideWith(
+        (_) => Completer<LiveConnection>().future,
+      ),
+    ]);
+    final sub = ProviderScope.containerOf(
+      t.element(find.byType(SizedBox)),
+    ).listen(pushBootstrapProvider, (_, _) {});
+    addTearDown(sub.close);
+    await t.pumpAndSettle();
+
+    await expectLater(signOut(ref), throwsA(isA<FileSystemException>()));
+    await t.pumpAndSettle();
+    expect(ref.read(signingOutProvider), isFalse);
+    expect(push.calls, [
+      'requestPermission',
+      'unregister',
+      'requestPermission',
+    ]);
+  });
+
+  testWidgets('signOut drops the unread counts and the reads on their way', (
+    t,
+  ) async {
+    final ref = await _mountRef(
+      t,
+      baseOverrides(_GatedOutbox(Future<void>.value()), _FakeMessageDb()),
+    );
+    ref.read(serverUnreadProvider.notifier).set('room1', 3);
+    ref.read(readReportProvider.notifier)
+      ..received('room1', '01JA')
+      ..report('room1');
+    expect(ref.read(freshUnreadProvider), isNotEmpty);
+
+    await signOut(ref);
+    await t.pumpAndSettle();
+    expect(ref.read(serverUnreadProvider), isEmpty);
+    expect(ref.read(freshUnreadProvider), isEmpty);
+    expect(ref.read(readReportProvider), isEmpty);
   });
 
   testWidgets('signOut gives the next account a fresh read-state store', (

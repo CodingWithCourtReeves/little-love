@@ -488,13 +488,20 @@ class SqliteMessageDb implements MessageDb {
       whereArgs: [server.id],
       limit: 1,
     );
+    if (existing.isNotEmpty) {
+      // A replay brought it before this echo was applied (or this is a
+      // duplicate echo): drop the optimistic row. Moving it onto the same id
+      // would break the primary key.
+      await _db.delete('messages', where: 'id = ?', whereArgs: [clientMsgId]);
+      return;
+    }
     final n = await _db.update(
       'messages',
       {..._toRow(server, server.to), 'client_msg_id': clientMsgId},
       where: 'id = ?',
       whereArgs: [clientMsgId],
     );
-    if (n == 0 && existing.isEmpty) {
+    if (n == 0) {
       // No optimistic row to swap and no server row yet: plain idempotent insert.
       // (upsert applies any pending edit for the now-present id.)
       await upsert(
@@ -502,12 +509,8 @@ class SqliteMessageDb implements MessageDb {
         roomId: server.to,
       );
       return;
-    } else if (existing.isNotEmpty) {
-      // Server id already present (duplicate echo): drop the optimistic row.
-      await _db.delete('messages', where: 'id = ?', whereArgs: [clientMsgId]);
-    } else {
-      await _advanceHwm(server.to, server.id);
     }
+    await _advanceHwm(server.to, server.id);
     // The optimistic row is now under its authoritative server id: an edit that
     // raced ahead of this reconcile applies now.
     await _applyPendingEdit(server.id, server.from);

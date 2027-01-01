@@ -40,6 +40,18 @@ final attachmentCacheWipeProvider = Provider<Future<void> Function()>(
 /// file, and the outbox queue, then invalidates [accountProvider] — which
 /// cascades to tear down the live socket and identity (both watch it).
 Future<void> signOut(WidgetRef ref) async {
+  try {
+    await _signOut(ref);
+  } catch (_) {
+    // Still signed in, so this phone should go on getting notifications: start
+    // over with registering it.
+    ref.invalidate(signingOutProvider);
+    ref.invalidate(pushRegistrationProvider);
+    rethrow;
+  }
+}
+
+Future<void> _signOut(WidgetRef ref) async {
   final username = ref.read(accountProvider).valueOrNull?.username;
 
   // While the connection is still up.

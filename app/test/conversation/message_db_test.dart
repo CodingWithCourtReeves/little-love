@@ -441,6 +441,15 @@ void main() {
       expect(await db.draftFor('room1'), isNull);
     });
 
+    test('reconcile drops the sending copy when a replay brought the message '
+        'first', () async {
+      final db = await freshDb();
+      await db.upsert(msg('uuid-echo'), roomId: 'room1');
+      await db.upsert(msg('01A'), roomId: 'room1');
+      await db.reconcile('uuid-echo', msg('01A'));
+      expect((await db.messagesFor('room1')).single.id, '01A');
+    });
+
     test('clear wipes reads waiting to be confirmed (sign-out)', () async {
       final db = await freshDb();
       await db.savePendingRead('room1', '01A');

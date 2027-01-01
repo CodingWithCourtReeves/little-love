@@ -215,10 +215,11 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
 
   /// Swap an optimistic local echo (keyed by `clientMsgId`) for the
   /// authoritative server row, preserving its position in the buffer. Used
-  /// when the server echoes back the sender's own self-copy. Idempotent:
-  /// if `server.id` is already present, do nothing (a duplicate echo); if no
-  /// echo with `clientMsgId` exists (e.g. it was never rendered), fall back to
-  /// a plain idempotent append.
+  /// when the server echoes back the sender's own self-copy. Idempotent: if
+  /// `server.id` is already present, only the local echo goes (subscribing
+  /// again while a send is in flight can replay the message before its echo is
+  /// applied); if no echo with `clientMsgId` exists (e.g. it was never
+  /// rendered), fall back to a plain idempotent append.
   void reconcile(String clientMsgId, Msg server) {
     if (_validlyTombstoned(server.id, server.from) ||
         _deletedForMe.contains(server.id)) {
@@ -228,8 +229,17 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
       if (idx >= 0) state = [...state]..removeAt(idx);
       return;
     }
-    if (state.any((m) => m.id == server.id)) return;
     final idx = state.indexWhere((m) => m.id == clientMsgId);
+    final present = state.indexWhere((m) => m.id == server.id);
+    if (present >= 0) {
+      if (idx < 0) return;
+      state = List.unmodifiable(
+        [...state]
+          ..[present] = state[present].copyWith(clientMsgId: clientMsgId)
+          ..removeAt(idx),
+      );
+      return;
+    }
     if (idx == -1) {
       // No optimistic row to swap. If the user cancelled this send while it was
       // in flight, a late echo must not re-add it — drop the orphan echo.

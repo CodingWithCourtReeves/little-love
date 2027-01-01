@@ -108,7 +108,12 @@ class RoomMessageRouter {
   void onLooking() {
     ref.read(serverUnreadProvider.notifier).expire();
     for (final roomId in [..._live]) {
-      unawaited(_sendSubscribe(roomId));
+      unawaited(
+        _sendSubscribe(roomId).catchError(
+          (Object e, StackTrace st) =>
+              reportFault(e, st, context: 'resubscribe'),
+        ),
+      );
     }
     // What arrived in the open chat in the meantime is on screen now.
     final open = ref.read(activeRoomProvider);
