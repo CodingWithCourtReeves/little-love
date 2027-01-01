@@ -159,6 +159,6 @@ tests `server/tests/unread_ws.rs`, `push_send_ws.rs`, `push_tokens_store.rs`,
 
 ## Task 5: check it
 
-- [ ] Full suites, two simulators: badge after reactions, edits and unsends;
+- [x] Full suites, two simulators: badge after reactions, edits and unsends;
       reading offline; background arrival; relaunch keeps the badge.
-- [ ] `.claude/rules/*.md` and `REVIEW.md` brought up to date.
+- [x] `.claude/rules/*.md` and `REVIEW.md` brought up to date.
