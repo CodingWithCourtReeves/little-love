@@ -10,7 +10,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 mod common;
 use common::{
-    drain_rooms, fresh_store, handshake_as, insert_account, next_frame, spawn_server, Ws,
+    drain_rooms, expect_silence, expect_unread, fresh_store, handshake_as, insert_account,
+    next_frame, spawn_server, Ws,
 };
 
 fn x25519_b64(username: &str) -> String {
@@ -55,8 +56,9 @@ async fn paired_pair(
     (court, kaitlyn, room_id)
 }
 
-/// court sends one message (with a self-copy) to kaitlyn. Returns the message id.
-async fn court_sends(court: &mut Ws, kaitlyn: &mut Ws, room_id: &str) -> String {
+/// court sends one message (with a self-copy) to kaitlyn, which leaves her with
+/// `unread` unread. Returns the message id.
+async fn court_sends(court: &mut Ws, kaitlyn: &mut Ws, room_id: &str, unread: i64) -> String {
     let mut bodies = HashMap::new();
     bodies.insert(x25519_b64("kaitlyn"), "ct_for_kait".to_string());
     bodies.insert(x25519_b64("court"), "ct_for_self".to_string());
@@ -76,6 +78,7 @@ async fn court_sends(court: &mut Ws, kaitlyn: &mut Ws, room_id: &str) -> String 
     // follows but we read kaitlyn's here.
     let to_kait = next_frame(kaitlyn).await;
     assert_eq!(to_kait["body"], "ct_for_kait");
+    expect_unread(kaitlyn, room_id, unread, None).await;
     let _self_echo = next_frame(court).await; // drain court's live self-copy
     to_kait["id"].as_str().unwrap().to_string()
 }
@@ -91,7 +94,7 @@ async fn mark_read_relays_read_frame_to_sender() {
     let addr = spawn_server(Some(store.clone())).await;
 
     let (mut court, mut kaitlyn, room_id) = paired_pair(&store, addr, &court_sk, &kait_sk).await;
-    let msg_id = court_sends(&mut court, &mut kaitlyn, &room_id).await;
+    let msg_id = court_sends(&mut court, &mut kaitlyn, &room_id, 1).await;
 
     // Kaitlyn opens the chat and acks everything up to msg_id.
     kaitlyn
@@ -112,6 +115,9 @@ async fn mark_read_relays_read_frame_to_sender() {
     assert_eq!(read["room_id"], room_id);
     assert_eq!(read["reader"], "kaitlyn");
     assert_eq!(read["message_ids"][0], msg_id);
+
+    // Kaitlyn hears that her read was saved, and what's left.
+    expect_unread(&mut kaitlyn, &room_id, 0, Some(&msg_id)).await;
 }
 
 #[file_serial(db)]
@@ -125,7 +131,7 @@ async fn subscribe_replays_read_flag_after_partner_reads() {
     let addr = spawn_server(Some(store.clone())).await;
 
     let (mut court, mut kaitlyn, room_id) = paired_pair(&store, addr, &court_sk, &kait_sk).await;
-    let msg_id = court_sends(&mut court, &mut kaitlyn, &room_id).await;
+    let msg_id = court_sends(&mut court, &mut kaitlyn, &room_id, 1).await;
 
     kaitlyn
         .send(WsMessage::Text(
@@ -177,7 +183,7 @@ async fn subscribe_backfills_read_state_past_the_watermark() {
     let addr = spawn_server(Some(store.clone())).await;
 
     let (mut court, mut kaitlyn, room_id) = paired_pair(&store, addr, &court_sk, &kait_sk).await;
-    let msg_id = court_sends(&mut court, &mut kaitlyn, &room_id).await;
+    let msg_id = court_sends(&mut court, &mut kaitlyn, &room_id, 1).await;
 
     // Kaitlyn reads; court drains the live Read frame. (Equivalent to court
     // having been offline and missing it — what matters below is that the read
@@ -258,8 +264,8 @@ async fn subscribe_restores_my_read_marker_past_the_watermark() {
     let addr = spawn_server(Some(store.clone())).await;
 
     let (mut court, mut kaitlyn, room_id) = paired_pair(&store, addr, &court_sk, &kait_sk).await;
-    let read_id = court_sends(&mut court, &mut kaitlyn, &room_id).await;
-    let unread_id = court_sends(&mut court, &mut kaitlyn, &room_id).await;
+    let read_id = court_sends(&mut court, &mut kaitlyn, &room_id, 1).await;
+    let unread_id = court_sends(&mut court, &mut kaitlyn, &room_id, 2).await;
     kaitlyn
         .send(WsMessage::Text(
             serde_json::json!({
@@ -272,6 +278,7 @@ async fn subscribe_restores_my_read_marker_past_the_watermark() {
         .await
         .unwrap();
     let _ = next_frame(&mut court).await; // The Read relay: the mark has landed.
+    expect_unread(&mut kaitlyn, &room_id, 1, Some(&read_id)).await;
     drop(kaitlyn);
 
     let mut kaitlyn2 = resubscribe(addr, "kaitlyn", &kait_sk, &room_id, &unread_id).await;
@@ -289,6 +296,7 @@ async fn subscribe_restores_my_read_marker_past_the_watermark() {
     let got: chrono::DateTime<chrono::Utc> =
         marker["read_up_to"].as_str().unwrap().parse().unwrap();
     assert_eq!(got, want);
+    expect_unread(&mut kaitlyn2, &room_id, 1, None).await;
 }
 
 #[file_serial(db)]
@@ -302,14 +310,11 @@ async fn subscribe_sends_no_read_marker_when_nothing_was_read() {
     let addr = spawn_server(Some(store.clone())).await;
 
     let (mut court, mut kaitlyn, room_id) = paired_pair(&store, addr, &court_sk, &kait_sk).await;
-    let id = court_sends(&mut court, &mut kaitlyn, &room_id).await;
+    let id = court_sends(&mut court, &mut kaitlyn, &room_id, 1).await;
     drop(kaitlyn);
 
     let mut kaitlyn2 = resubscribe(addr, "kaitlyn", &kait_sk, &room_id, &id).await;
-    let quiet = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        next_frame(&mut kaitlyn2),
-    )
-    .await;
-    assert!(quiet.is_err(), "expected no frame, got {quiet:?}");
+    // Only the unread count, which every Subscribe ends with.
+    expect_unread(&mut kaitlyn2, &room_id, 1, None).await;
+    expect_silence(&mut kaitlyn2).await;
 }

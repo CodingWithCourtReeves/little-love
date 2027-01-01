@@ -4,6 +4,7 @@ pub mod calls;
 pub mod config;
 pub mod diag;
 pub mod invites;
+pub mod notify;
 pub mod profiles;
 pub mod push;
 pub mod push_tokens;

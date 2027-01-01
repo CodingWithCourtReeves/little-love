@@ -95,23 +95,23 @@ Older apps drop it as an unknown kind.
 tests `server/tests/unread_ws.rs`, `push_send_ws.rs`, `push_tokens_store.rs`,
 `migration_0018_schema.rs`, `wire.rs` unit tests.
 
-- [ ] `messages.counts BOOLEAN NOT NULL DEFAULT TRUE`, and a partial index for
+- [x] `messages.counts BOOLEAN NOT NULL DEFAULT TRUE`, and a partial index for
       the count: `(recipient_account_id, room_id) WHERE read_at IS NULL AND counts`.
-- [ ] `MessageRow.counts`; `insert_many` stores it. `unread_count(account)` and
+- [x] `MessageRow.counts`; `insert_many` stores it. `unread_count(account)` and
       new `unread_count_in_room(account, room)` count only `counts` rows.
-- [ ] `Store::stop_counting(room_id, sender_account_id, message_id) ->
+- [x] `Store::stop_counting(room_id, sender_account_id, message_id) ->
       anyhow::Result<bool>`: true if a row that was unread and counting changed.
-- [ ] `Send.notify` / `Send.unsends`, `RoomServerFrame::Unread`.
-- [ ] One async lock per account around count-then-deliver and around
+- [x] `Send.notify` / `Send.unsends`, `RoomServerFrame::Unread`.
+- [x] One async lock per account around count-then-deliver and around
       count-then-push.
-- [ ] `PushMessage.alert: PushAlert { Message, Reaction, BadgeOnly }` and
+- [x] `PushMessage.alert: PushAlert { Message, Reaction, BadgeOnly }` and
       `badge: Option<u32>`: a failed count sends the push without a badge.
       `Reaction` uses its own collapse id so it doesn't replace the message's
       banner. `BadgeOnly` has no text, sound or mutable-content.
-- [ ] `Transient` is retried up to 3 more times (1 s, 5 s, 30 s), with the badge
+- [x] `Transient` is retried up to 3 more times (1 s, 5 s, 30 s), with the badge
       counted again each time. A retry for a message that has since been read or
       unsent is dropped. Giving up is logged at warn, without the token.
-- [ ] Registering a token removes the same token, or the same device, from any
+- [x] Registering a token removes the same token, or the same device, from any
       other account.
 
 ## Task 2: app, sending

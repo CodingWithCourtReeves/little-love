@@ -11,7 +11,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 mod common;
 use common::{
-    drain_rooms, fresh_store, handshake_as, insert_account, next_frame, spawn_server, Ws,
+    drain_rooms, expect_unread, fresh_store, handshake_as, insert_account, next_frame,
+    spawn_server, Ws,
 };
 
 /// x25519_pub bytes that `insert_account` assigns: the username bytes padded
@@ -98,6 +99,7 @@ async fn send_routes_to_room_members() {
     assert_eq!(m["room_id"], room_id);
     assert_eq!(m["from"], "court");
     assert_eq!(m["body"], "ct_for_kait");
+    expect_unread(&mut kaitlyn, &room_id, 1, None).await;
 
     let stored: (String,) = sqlx::query_as(
         "SELECT body FROM messages m
@@ -152,7 +154,7 @@ async fn subscribe_replays_message_history() {
 
     let (mut court, mut kaitlyn, room_id) = paired_pair(&store, addr, &court_sk, &kait_sk).await;
 
-    for tag in ["a", "b"] {
+    for (tag, unread) in [("a", 1), ("b", 2)] {
         let mut bodies = HashMap::new();
         bodies.insert(x25519_b64("court"), format!("ct_court_{tag}"));
         kaitlyn
@@ -168,6 +170,7 @@ async fn subscribe_replays_message_history() {
             .await
             .unwrap();
         let _ = next_frame(&mut court).await;
+        expect_unread(&mut court, &room_id, unread, None).await;
     }
 
     drop(court);
@@ -190,6 +193,7 @@ async fn subscribe_replays_message_history() {
     assert_eq!(m1["replayed"], true);
     assert_eq!(m2["body"], "ct_court_b");
     assert_eq!(m2["replayed"], true);
+    expect_unread(&mut court2, &room_id, 2, None).await;
 }
 
 #[file_serial(db)]
@@ -229,6 +233,7 @@ async fn self_copy_is_echoed_with_client_msg_id_and_replays() {
     let to_kait = next_frame(&mut kaitlyn).await;
     assert_eq!(to_kait["body"], "ct_for_kait");
     assert!(to_kait.get("client_msg_id").is_none(), "{to_kait}");
+    expect_unread(&mut kaitlyn, &room_id, 1, None).await;
 
     // Sender gets the live self-copy echoed back with client_msg_id.
     let to_self = next_frame(&mut court).await;
@@ -255,6 +260,8 @@ async fn self_copy_is_echoed_with_client_msg_id_and_replays() {
     assert_eq!(replayed["body"], "ct_for_self");
     assert_eq!(replayed["replayed"], true);
     assert!(replayed.get("client_msg_id").is_none(), "{replayed}");
+    // His own message isn't unread for him.
+    expect_unread(&mut court2, &room_id, 0, None).await;
 }
 
 #[file_serial(db)]
@@ -295,4 +302,6 @@ async fn multi_session_fanout_reaches_every_open_socket() {
     assert_eq!(b["body"], "ct_for_court");
     assert_eq!(a["from"], "kaitlyn");
     assert_eq!(b["from"], "kaitlyn");
+    expect_unread(&mut court_a, &room_id, 1, None).await;
+    expect_unread(&mut court_b, &room_id, 1, None).await;
 }

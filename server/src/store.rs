@@ -17,6 +17,9 @@ pub struct MessageRow {
     /// it. Output-only — computed by [`Store::messages_for_recipient`] and
     /// ignored on insert (the column defaults NULL, then `mark_read` sets it).
     pub read: bool,
+    /// Whether this row counts as an unread message: false for a reaction, an
+    /// edit, an unsend or a timeline line (`Send.notify`).
+    pub counts: bool,
 }
 
 #[derive(Clone)]
@@ -24,7 +27,7 @@ pub struct Store {
     pool: PgPool,
 }
 
-type MessageDbRow = (String, String, i64, i64, String, DateTime<Utc>, bool);
+type MessageDbRow = (String, String, i64, i64, String, DateTime<Utc>, bool, bool);
 
 impl Store {
     pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
@@ -39,8 +42,8 @@ impl Store {
 
     pub async fn insert(&self, row: MessageRow) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO messages (id, room_id, from_account_id, recipient_account_id, body, ts)
-             VALUES ($1, $2, $3, $4, $5, $6)
+            "INSERT INTO messages (id, room_id, from_account_id, recipient_account_id, body, ts, counts)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (id, recipient_account_id) DO NOTHING",
         )
         .bind(&row.id)
@@ -49,6 +52,7 @@ impl Store {
         .bind(row.recipient_account_id)
         .bind(&row.body)
         .bind(row.ts)
+        .bind(row.counts)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -63,8 +67,8 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         for row in rows {
             sqlx::query(
-                "INSERT INTO messages (id, room_id, from_account_id, recipient_account_id, body, ts)
-                 VALUES ($1, $2, $3, $4, $5, $6)
+                "INSERT INTO messages (id, room_id, from_account_id, recipient_account_id, body, ts, counts)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (id, recipient_account_id) DO NOTHING",
             )
             .bind(&row.id)
@@ -73,6 +77,7 @@ impl Store {
             .bind(row.recipient_account_id)
             .bind(&row.body)
             .bind(row.ts)
+            .bind(row.counts)
             .execute(&mut *tx)
             .await?;
         }
@@ -100,14 +105,14 @@ impl Store {
         // marked read. Meaningful for the caller's own self-copies (did the
         // partner read what I sent?); harmless for incoming messages, where the
         // client never renders a send marker anyway.
-        let read_expr = "EXISTS (SELECT 1 FROM messages r
+        let read_and_counts = "EXISTS (SELECT 1 FROM messages r
                  WHERE r.id = m.id
                    AND r.recipient_account_id <> m.recipient_account_id
-                   AND r.read_at IS NOT NULL) AS read";
+                   AND r.read_at IS NOT NULL) AS read, m.counts";
         let rows = if let Some(since) = since_message_id {
             sqlx::query_as::<_, MessageDbRow>(&format!(
                 "SELECT m.id, m.room_id, m.from_account_id, m.recipient_account_id, m.body, m.ts,
-                        {read_expr}
+                        {read_and_counts}
                  FROM messages m
                  WHERE m.room_id = $1 AND m.recipient_account_id = $2 AND m.id > $3
                  ORDER BY m.id ASC"
@@ -120,7 +125,7 @@ impl Store {
         } else {
             sqlx::query_as::<_, MessageDbRow>(&format!(
                 "SELECT m.id, m.room_id, m.from_account_id, m.recipient_account_id, m.body, m.ts,
-                        {read_expr}
+                        {read_and_counts}
                  FROM messages m
                  WHERE m.room_id = $1 AND m.recipient_account_id = $2
                  ORDER BY m.id ASC"
@@ -133,14 +138,17 @@ impl Store {
         Ok(rows
             .into_iter()
             .map(
-                |(id, room_id, from_account_id, recipient_account_id, body, ts, read)| MessageRow {
-                    id,
-                    room_id,
-                    from_account_id,
-                    recipient_account_id,
-                    body,
-                    ts,
-                    read,
+                |(id, room_id, from_account_id, recipient_account_id, body, ts, read, counts)| {
+                    MessageRow {
+                        id,
+                        room_id,
+                        from_account_id,
+                        recipient_account_id,
+                        body,
+                        ts,
+                        read,
+                        counts,
+                    }
                 },
             )
             .collect())
@@ -225,18 +233,93 @@ impl Store {
         Ok(ts)
     }
 
-    /// Total unread incoming messages for an account, across all its rooms —
-    /// drives the app-icon badge. Excludes the account's own self-copies.
+    /// Total unread messages for an account, across all its rooms: the app-icon
+    /// badge. Leaves out rows that don't count (reactions, edits, unsends and
+    /// unsent messages) and the account's own self-copies.
     pub async fn unread_count(&self, account_id: i64) -> anyhow::Result<i64> {
         let (n,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM messages
              WHERE recipient_account_id = $1
                AND from_account_id <> $1
-               AND read_at IS NULL",
+               AND read_at IS NULL
+               AND counts",
         )
         .bind(account_id)
         .fetch_one(&self.pool)
         .await?;
         Ok(n)
+    }
+
+    /// [`Self::unread_count`] for one room: what the `Unread` frame carries.
+    pub async fn unread_count_in_room(
+        &self,
+        account_id: i64,
+        room_id: &str,
+    ) -> anyhow::Result<i64> {
+        let (n,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM messages
+             WHERE recipient_account_id = $1
+               AND room_id = $2
+               AND from_account_id <> $1
+               AND read_at IS NULL
+               AND counts",
+        )
+        .bind(account_id)
+        .bind(room_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n)
+    }
+
+    /// Stop an unsent message counting as unread. True if that changed a count,
+    /// i.e. it was still unread and counting for someone.
+    ///
+    /// The id comes from the client, so the rule is enforced here: only the
+    /// message's own sender, and only in the room they named. Anything else
+    /// matches no row.
+    pub async fn stop_counting(
+        &self,
+        room_id: &str,
+        sender_account_id: i64,
+        message_id: &str,
+    ) -> anyhow::Result<bool> {
+        let done = sqlx::query(
+            "UPDATE messages
+             SET counts = FALSE
+             WHERE id = $1
+               AND room_id = $2
+               AND from_account_id = $3
+               AND recipient_account_id <> $3
+               AND read_at IS NULL
+               AND counts",
+        )
+        .bind(message_id)
+        .bind(room_id)
+        .bind(sender_account_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Whether `recipient_account_id` still has this message unread, and it
+    /// still counts. False once it's read, unsent, or deleted with its room, so
+    /// a push about it would be wrong.
+    pub async fn is_unread_message(
+        &self,
+        message_id: &str,
+        recipient_account_id: i64,
+    ) -> anyhow::Result<bool> {
+        let (unread,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM messages
+             WHERE id = $1
+               AND recipient_account_id = $2
+               AND read_at IS NULL
+               AND counts)",
+        )
+        .bind(message_id)
+        .bind(recipient_account_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(unread)
     }
 }

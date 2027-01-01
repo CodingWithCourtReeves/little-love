@@ -25,6 +25,7 @@ async fn send_one(
                 body: body.into(),
                 ts: chrono::Utc::now(),
                 read: false,
+                counts: true,
             })
             .await
             .unwrap();
