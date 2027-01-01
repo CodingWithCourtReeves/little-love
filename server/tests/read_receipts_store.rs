@@ -25,6 +25,7 @@ async fn send_one(
                 body: body.into(),
                 ts: chrono::Utc::now(),
                 read: false,
+                counts: true,
             })
             .await
             .unwrap();
@@ -47,8 +48,8 @@ async fn mark_read_flips_partner_rows_and_reports_senders() {
 
     // Both of court's messages flipped, each attributed to court.
     assert_eq!(flipped.len(), 2);
-    assert!(flipped.iter().all(|(_, from)| *from == court));
-    let mut ids: Vec<&str> = flipped.iter().map(|(id, _)| id.as_str()).collect();
+    assert!(flipped.iter().all(|row| row.from_account_id == court));
+    let mut ids: Vec<&str> = flipped.iter().map(|row| row.id.as_str()).collect();
     ids.sort();
     assert_eq!(ids, vec![id1.as_str(), id2.as_str()]);
 
@@ -130,4 +131,42 @@ async fn replay_reports_read_state_on_senders_self_copy() {
         .unwrap();
     assert_eq!(after.len(), 1);
     assert!(after[0].read, "should be read after partner mark_read");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn newest_read_incoming_ts_ignores_unread_and_my_own_messages() {
+    let store = common::fresh_store().await;
+    let (court, kait, room) = common::seed_couple_room(&store).await;
+
+    // Nothing read yet: no marker to restore.
+    assert_eq!(
+        store.newest_read_incoming_ts(&room, kait).await.unwrap(),
+        None
+    );
+
+    let id1 = "01J000000000000000000000AA".to_string();
+    let id2 = "01J000000000000000000000BB".to_string();
+    send_one(&store, &id1, &room, court, kait).await;
+    send_one(&store, &id2, &room, court, kait).await;
+    store.mark_read(&room, kait, &id1).await.unwrap();
+
+    // Kaitlyn's marker is the timestamp of the newest message she has read.
+    let (want,): (chrono::DateTime<chrono::Utc>,) =
+        sqlx::query_as("SELECT ts FROM messages WHERE id = $1 AND recipient_account_id = $2")
+            .bind(&id1)
+            .bind(kait)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        store.newest_read_incoming_ts(&room, kait).await.unwrap(),
+        Some(want)
+    );
+
+    // Court only sent messages, so Kaitlyn reading them gives him no marker.
+    assert_eq!(
+        store.newest_read_incoming_ts(&room, court).await.unwrap(),
+        None
+    );
 }

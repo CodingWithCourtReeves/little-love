@@ -6,9 +6,12 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_sqlcipher/sqflite.dart';
 
 import '../attachment/attachment_descriptor.dart';
+import '../attachment/media_upload.dart';
+import '../channel/channel_picture.dart';
 import '../wire/message.dart';
 import 'composer_draft.dart';
 import 'link_preview.dart';
+import 'message_content.dart';
 import 'reply_ref.dart';
 import 'message_db_key.dart';
 import 'message_search.dart';
@@ -23,7 +26,7 @@ import 'message_search.dart';
 /// SQLCipher-backed production impl, and a `.test` factory that wraps a plain
 /// ffi [Database] so unit tests skip the native crypto layer.
 abstract class MessageDb {
-  static const schemaVersion = 5;
+  static const schemaVersion = 10;
 
   /// SQLCipher-backed impl living at `<app-support>/messages.db`.
   static Future<MessageDb> open() async {
@@ -63,6 +66,9 @@ abstract class MessageDb {
         deleted_by    TEXT,
         edited        INTEGER NOT NULL DEFAULT 0,
         reply_to      TEXT,
+        channel_update TEXT,
+        raw_body      TEXT,
+        album         TEXT,
         PRIMARY KEY (id)
       )
     ''');
@@ -87,6 +93,9 @@ abstract class MessageDb {
     await _createPendingEdits(db);
     await _createFts(db);
     await _createDrafts(db);
+    await _createDeletedForMe(db);
+    await _createMediaUploads(db);
+    await _createPendingReads(db);
   }
 
   static Future<void> onUpgrade(Database db, int oldV, int newV) async {
@@ -122,6 +131,98 @@ abstract class MessageDb {
       // Per-room composer drafts. A new, empty table: nothing to backfill.
       await _createDrafts(db);
     }
+    if (oldV < 6) {
+      // Channel pictures: the JSON-encoded channel_update content, and the raw
+      // plaintext of a kind this build can't render. Schema-only ALTERs, null
+      // default, so existing rows read as neither.
+      // Guarded: a downgrade only rewinds user_version and leaves the columns
+      // behind, and SQLite has no ADD COLUMN IF NOT EXISTS.
+      final have = (await db.rawQuery(
+        'PRAGMA table_info(messages)',
+      )).map((c) => c['name']).toSet();
+      for (final col in const ['channel_update', 'raw_body']) {
+        if (!have.contains(col)) {
+          await db.execute('ALTER TABLE messages ADD COLUMN $col TEXT');
+        }
+      }
+    }
+    if (oldV < 7) {
+      // Delete for me. A new, empty table: nothing to backfill.
+      await _createDeletedForMe(db);
+    }
+    if (oldV < 8) {
+      // Stop updates to unsent rows failing; see [_createFtsRemovalTriggers].
+      // IF EXISTS for the same downgrade reason as above. The read receipts the
+      // failures lost arrive again on the next reconnect.
+      await db.execute('DROP TRIGGER IF EXISTS messages_ad');
+      await db.execute('DROP TRIGGER IF EXISTS messages_au');
+      await _createFtsRemovalTriggers(db);
+      // The old trigger's redundant removals sometimes succeeded instead, which
+      // left stray entries in the index. Refill it from live rows only: FTS5's
+      // own 'rebuild' would put unsent bodies back. Only the index changes.
+      await db.execute(
+        "INSERT INTO messages_fts(messages_fts) VALUES('delete-all')",
+      );
+      await db.execute(
+        'INSERT INTO messages_fts(rowid, body) '
+        'SELECT rowid, body FROM messages WHERE deleted = 0',
+      );
+    }
+    if (oldV < 9) {
+      // Photos sent together: the JSON-encoded descriptors. Null default, so
+      // existing rows read as not a group. Guarded like v6.
+      final have = (await db.rawQuery(
+        'PRAGMA table_info(messages)',
+      )).map((c) => c['name']).toSet();
+      if (!have.contains('album')) {
+        await db.execute('ALTER TABLE messages ADD COLUMN album TEXT');
+      }
+      await _createMediaUploads(db);
+    }
+    if (oldV < 10) await _createPendingReads(db);
+  }
+
+  /// Reads the server hasn't confirmed yet ([ReadReportNotifier]).
+  ///
+  /// `IF NOT EXISTS` for the same downgrade reason as [_createDrafts].
+  static Future<void> _createPendingReads(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS pending_reads (
+        room_id TEXT PRIMARY KEY,
+        up_to   TEXT NOT NULL
+      )
+    ''');
+  }
+
+  /// Photos still uploading ([MediaUpload]). [body] is the message they will
+  /// become, captions included, so it belongs under SQLCipher and not in the
+  /// outbox.
+  ///
+  /// `IF NOT EXISTS` for the same downgrade reason as [_createDrafts].
+  static Future<void> _createMediaUploads(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS media_uploads (
+        client_msg_id TEXT PRIMARY KEY,
+        room_id       TEXT NOT NULL,
+        created_at    INTEGER NOT NULL,
+        body          TEXT NOT NULL,
+        failed        INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+  }
+
+  /// Server ids deleted on this device only ([deleteForMe]). A side table
+  /// because the `messages` row itself is removed, mirroring [tombstones].
+  /// [upsert] and [applyEdit] refuse these ids; read paths ([messagesFor],
+  /// [search]) also leave them out as a backstop.
+  ///
+  /// `IF NOT EXISTS` for the same downgrade reason as [_createDrafts].
+  static Future<void> _createDeletedForMe(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS deleted_for_me (
+        target_id TEXT PRIMARY KEY
+      )
+    ''');
   }
 
   /// One unsent composer draft per room (text + JSON-encoded [ReplyRef]). Kept
@@ -173,16 +274,26 @@ abstract class MessageDb {
         INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
       END
     ''');
+    await _createFtsRemovalTriggers(db);
+  }
+
+  /// Keep the index in step on delete and update. An unsent row (`deleted = 1`)
+  /// is already out of the index, and asking FTS5 to remove a row it doesn't
+  /// hold fails the whole statement with "database disk image is malformed". So
+  /// only a live row is removed. Unguarded, any later update to an unsent row
+  /// failed, and reconnects hit that every time: they re-send read receipts for
+  /// my own sent messages, unsent ones included, which lost the whole batch.
+  static Future<void> _createFtsRemovalTriggers(Database db) async {
     await db.execute('''
       CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
         INSERT INTO messages_fts(messages_fts, rowid, body)
-          VALUES('delete', old.rowid, old.body);
+          SELECT 'delete', old.rowid, old.body WHERE old.deleted = 0;
       END
     ''');
     await db.execute('''
       CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
         INSERT INTO messages_fts(messages_fts, rowid, body)
-          VALUES('delete', old.rowid, old.body);
+          SELECT 'delete', old.rowid, old.body WHERE old.deleted = 0;
         INSERT INTO messages_fts(rowid, body)
           SELECT new.rowid, new.body WHERE new.deleted = 0;
       END
@@ -203,9 +314,38 @@ abstract class MessageDb {
   /// Records a tombstone so a later out-of-order [upsert] stays suppressed.
   Future<void> applyDelete(String targetId, {required String requestedBy});
 
+  /// Delete [targetId] from this device only. Mirrors
+  /// [MessageStore.deleteForMe]: any author, no frame. The row (and with it
+  /// the plaintext and its search entry) is removed, not just hidden; only the
+  /// id is kept, so a replayed [upsert] or a later [applyEdit] can't write it
+  /// back. Idempotent.
+  Future<void> deleteForMe(String targetId);
+
+  /// Every id passed to [deleteForMe], across rooms (ids are globally unique),
+  /// for seeding [MessageStore.seedDeletedForMe] on hydrate.
+  Future<Set<String>> deletedForMeIds();
+
+  /// Rooms with any local data (messages, a sync anchor, a draft, an upload). The
+  /// reconnect sweep compares this with the server's room list to find
+  /// channels deleted while this phone was offline.
+  Future<Set<String>> roomIds();
+
+  /// Wipe every local trace of [roomId] (a deleted channel), in one
+  /// transaction: its messages (the FTS delete trigger drops their search
+  /// entries), sync anchor, draft, and the per-message side tables
+  /// (tombstones, pending edits, Delete for Me ids) for its message ids.
+  /// Returns the room's attachment descriptors so the caller can evict their
+  /// decrypted cache files. Idempotent.
+  Future<List<AttachmentDescriptor>> purgeRoom(String roomId);
+
   /// Set [username] → [emoji] on [targetId], or remove it when [emoji] is empty.
   /// No-op if the target isn't stored.
-  Future<void> applyReaction(String targetId, String username, String emoji);
+  Future<void> applyReaction(
+    String targetId,
+    String username,
+    String emoji, {
+    int photo = 0,
+  });
 
   /// Apply an edit onto [targetId]: replace its body with [text] and its link
   /// preview with [preview] (null clears it), and flag it edited. Only the author
@@ -222,16 +362,32 @@ abstract class MessageDb {
   /// Mark the given ids' send status as read (double-heart).
   Future<void> markRead(List<String> ids);
 
+  /// Room id → the newest message id read there, for every read the server
+  /// hasn't confirmed.
+  Future<Map<String, String>> pendingReads();
+
+  /// Save that [roomId] is read up to [upTo] until [removePendingRead]. Never
+  /// moves a saved read back.
+  Future<void> savePendingRead(String roomId, String upTo);
+
+  /// The server knows [roomId] is read up to [upTo]. A newer saved read stays.
+  Future<void> removePendingRead(String roomId, String upTo);
+
   /// Max stored server id for [roomId] (delta-sync anchor), or null if empty.
   Future<String?> highWaterMark(String roomId);
 
-  /// Full-text search over message bodies, ranked by BM25 blended with a mild
-  /// recency boost. Scoped to [roomId] when given (in-channel), otherwise across
-  /// all rooms (global). Empty/whitespace queries return nothing.
+  /// Full-text search over message bodies, in [order]. Scoped to [roomId] when
+  /// given (in-channel), otherwise across all rooms (global), and to messages
+  /// sent by [from] when given. At most [limit] hits, taken after the filters
+  /// and the ordering, so [SearchOrder.newest] keeps the newest matches and a
+  /// sender filter never comes back short. Empty/whitespace queries return
+  /// nothing.
   Future<List<SearchHit>> search(
     String query, {
     String? roomId,
+    String? from,
     int limit = 50,
+    SearchOrder order = SearchOrder.relevance,
   });
 
   /// The saved composer draft for [roomId], or null if there is none.
@@ -241,6 +397,18 @@ abstract class MessageDb {
   /// An empty draft ([ComposerDraft.isEmpty]) deletes the stored one, so a sent
   /// or cleared composer leaves nothing behind.
   Future<void> saveDraft(String roomId, ComposerDraft draft);
+
+  /// Photos still on their way out, oldest first.
+  Future<List<MediaUpload>> uploads();
+
+  Future<void> addUpload(MediaUpload upload);
+
+  /// Save [upload]'s progress. False, and nothing written, when its row is gone:
+  /// it was cancelled, or the account or channel was wiped.
+  Future<bool> updateUpload(MediaUpload upload);
+
+  /// Returns `true` iff a row was deleted.
+  Future<bool> removeUpload(String clientMsgId);
 
   /// Wipe all local state (used on sign-out).
   Future<void> clear();
@@ -260,11 +428,27 @@ class SqliteMessageDb implements MessageDb {
       limit: 1,
     );
     if (tomb.isNotEmpty && tomb.first['requested_by'] == msg.from) return;
+    // Nor does one I deleted for me (its plaintext must not land again). The
+    // high-water-mark still advances so delta sync resumes past it.
+    if (await _isDeletedForMe(msg.id)) {
+      await _advanceHwm(roomId, msg.id);
+      return;
+    }
     await _db.insert(
       'messages',
       _toRow(msg, roomId),
       conflictAlgorithm: ConflictAlgorithm.ignore,
     );
+    // A hidden row (a kind an older build couldn't read) that this build now
+    // understands replaces its placeholder; the insert above ignored the clash.
+    if (msg.unsupportedBody == null) {
+      await _db.update(
+        'messages',
+        _toRow(msg, roomId),
+        where: 'id = ? AND raw_body IS NOT NULL',
+        whereArgs: [msg.id],
+      );
+    }
     // An edit for this id may have arrived before the row did; apply it now.
     await _applyPendingEdit(msg.id, msg.from);
     await _advanceHwm(roomId, msg.id);
@@ -274,7 +458,9 @@ class SqliteMessageDb implements MessageDb {
   Future<List<Msg>> messagesFor(String roomId) async {
     final rows = await _db.query(
       'messages',
-      where: 'room_id = ? AND deleted = 0',
+      where:
+          'room_id = ? AND deleted = 0 '
+          'AND id NOT IN (SELECT target_id FROM deleted_for_me)',
       whereArgs: [roomId],
       orderBy: 'id ASC',
     );
@@ -283,6 +469,8 @@ class SqliteMessageDb implements MessageDb {
 
   @override
   Future<void> reconcile(String clientMsgId, Msg server) async {
+    // The server has it, so nothing of it is still to upload.
+    await removeUpload(clientMsgId);
     final tomb = await _db.query(
       'tombstones',
       where: 'target_id = ?',
@@ -300,13 +488,20 @@ class SqliteMessageDb implements MessageDb {
       whereArgs: [server.id],
       limit: 1,
     );
+    if (existing.isNotEmpty) {
+      // A replay brought it before this echo was applied (or this is a
+      // duplicate echo): drop the optimistic row. Moving it onto the same id
+      // would break the primary key.
+      await _db.delete('messages', where: 'id = ?', whereArgs: [clientMsgId]);
+      return;
+    }
     final n = await _db.update(
       'messages',
       {..._toRow(server, server.to), 'client_msg_id': clientMsgId},
       where: 'id = ?',
       whereArgs: [clientMsgId],
     );
-    if (n == 0 && existing.isEmpty) {
+    if (n == 0) {
       // No optimistic row to swap and no server row yet: plain idempotent insert.
       // (upsert applies any pending edit for the now-present id.)
       await upsert(
@@ -314,12 +509,8 @@ class SqliteMessageDb implements MessageDb {
         roomId: server.to,
       );
       return;
-    } else if (existing.isNotEmpty) {
-      // Server id already present (duplicate echo): drop the optimistic row.
-      await _db.delete('messages', where: 'id = ?', whereArgs: [clientMsgId]);
-    } else {
-      await _advanceHwm(server.to, server.id);
     }
+    await _advanceHwm(server.to, server.id);
     // The optimistic row is now under its authoritative server id: an edit that
     // raced ahead of this reconcile applies now.
     await _applyPendingEdit(server.id, server.from);
@@ -352,11 +543,116 @@ class SqliteMessageDb implements MessageDb {
   }
 
   @override
+  Future<void> deleteForMe(String targetId) async {
+    await _db.insert('deleted_for_me', {
+      'target_id': targetId,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    // The DELETE trigger drops it from the FTS index too.
+    await _db.delete('messages', where: 'id = ?', whereArgs: [targetId]);
+    await _db.delete(
+      'pending_edits',
+      where: 'target_id = ?',
+      whereArgs: [targetId],
+    );
+  }
+
+  @override
+  Future<Set<String>> deletedForMeIds() async {
+    final rows = await _db.query('deleted_for_me', columns: ['target_id']);
+    return {for (final r in rows) r['target_id'] as String};
+  }
+
+  @override
+  Future<Set<String>> roomIds() async {
+    final rows = await _db.rawQuery(
+      'SELECT room_id FROM messages UNION SELECT room_id FROM room_sync '
+      'UNION SELECT room_id FROM drafts '
+      'UNION SELECT room_id FROM media_uploads',
+    );
+    return {for (final r in rows) r['room_id'] as String};
+  }
+
+  @override
+  Future<List<AttachmentDescriptor>> purgeRoom(String roomId) async {
+    final attached = await _db.query(
+      'messages',
+      columns: ['attachment', 'album', 'channel_update'],
+      where:
+          'room_id = ? AND '
+          '(attachment IS NOT NULL OR channel_update IS NOT NULL)',
+      whereArgs: [roomId],
+    );
+    // Media sent in the room, and channel photos set on it: both may have a
+    // decrypted copy cached on disk.
+    final descriptors = [
+      for (final r in attached) ...[
+        // A group's first photo is also its `attachment`.
+        if (r['album'] case final String a)
+          ..._decodeAlbum(a)
+        else if (r['attachment'] case final String a)
+          AttachmentDescriptor.fromJson(jsonDecode(a) as Map<String, Object?>),
+        if (_decodeChannelUpdate(r['channel_update'])?.picture
+            case PhotoPicture(:final descriptor))
+          descriptor,
+      ],
+      for (final u in await uploads())
+        if (u.roomId == roomId) ...u.items,
+    ];
+    await _db.transaction((txn) async {
+      // An unsent row (deleted = 1) already left the FTS index through the
+      // UPDATE trigger, but the DELETE trigger below issues an FTS 'delete'
+      // for every row, and an external-content 'delete' of an entry that
+      // isn't there corrupts the index ("database disk image is malformed").
+      // Put those entries back first so every 'delete' matches one.
+      await txn.rawInsert(
+        'INSERT INTO messages_fts(rowid, body) '
+        'SELECT rowid, body FROM messages WHERE room_id = ? AND deleted = 1',
+        [roomId],
+      );
+      const inRoom = '(SELECT id FROM messages WHERE room_id = ?)';
+      for (final table in const [
+        'tombstones',
+        'pending_edits',
+        'deleted_for_me',
+      ]) {
+        await txn.delete(
+          table,
+          where: 'target_id IN $inRoom',
+          whereArgs: [roomId],
+        );
+      }
+      await txn.delete('messages', where: 'room_id = ?', whereArgs: [roomId]);
+      await txn.delete('room_sync', where: 'room_id = ?', whereArgs: [roomId]);
+      await txn.delete('drafts', where: 'room_id = ?', whereArgs: [roomId]);
+      await txn.delete(
+        'pending_reads',
+        where: 'room_id = ?',
+        whereArgs: [roomId],
+      );
+      await txn.delete(
+        'media_uploads',
+        where: 'room_id = ?',
+        whereArgs: [roomId],
+      );
+    });
+    return descriptors;
+  }
+
+  Future<bool> _isDeletedForMe(String id) async => (await _db.query(
+    'deleted_for_me',
+    where: 'target_id = ?',
+    whereArgs: [id],
+    limit: 1,
+  )).isNotEmpty;
+
+  @override
   Future<void> applyReaction(
     String targetId,
     String username,
-    String emoji,
-  ) async {
+    String emoji, {
+    int photo = 0,
+  }) async {
+    final key = Msg.reactionKey(username, photo);
     final row = await _db.query(
       'messages',
       where: 'id = ?',
@@ -368,9 +664,9 @@ class SqliteMessageDb implements MessageDb {
         (jsonDecode(row.first['reactions'] as String) as Map<String, Object?>)
             .map((k, v) => MapEntry(k, v as String));
     if (emoji.isEmpty) {
-      reactions.remove(username);
+      reactions.remove(key);
     } else {
-      reactions[username] = emoji;
+      reactions[key] = emoji;
     }
     await _db.update(
       'messages',
@@ -387,6 +683,9 @@ class SqliteMessageDb implements MessageDb {
     required String text,
     LinkPreview? preview,
   }) async {
+    // Deleted for me: the row is gone on purpose, so don't stash the new text
+    // as a pending edit either.
+    if (await _isDeletedForMe(targetId)) return;
     final row = await _db.query(
       'messages',
       where: 'id = ?',
@@ -467,6 +766,27 @@ class SqliteMessageDb implements MessageDb {
   }
 
   @override
+  Future<Map<String, String>> pendingReads() async => {
+    for (final r in await _db.query('pending_reads'))
+      r['room_id'] as String: r['up_to'] as String,
+  };
+
+  @override
+  Future<void> savePendingRead(String roomId, String upTo) => _db.rawInsert(
+    'INSERT INTO pending_reads(room_id, up_to) VALUES(?, ?) '
+    'ON CONFLICT(room_id) DO UPDATE SET up_to = excluded.up_to '
+    'WHERE excluded.up_to > pending_reads.up_to',
+    [roomId, upTo],
+  );
+
+  @override
+  Future<void> removePendingRead(String roomId, String upTo) => _db.delete(
+    'pending_reads',
+    where: 'room_id = ? AND up_to <= ?',
+    whereArgs: [roomId, upTo],
+  );
+
+  @override
   Future<String?> highWaterMark(String roomId) async {
     final rows = await _db.query(
       'room_sync',
@@ -482,21 +802,38 @@ class SqliteMessageDb implements MessageDb {
   Future<List<SearchHit>> search(
     String query, {
     String? roomId,
+    String? from,
     int limit = 50,
+    SearchOrder order = SearchOrder.relevance,
   }) async {
     final match = _toPrefixMatch(query);
     if (match.isEmpty) return const [];
-    final where = StringBuffer('messages_fts MATCH ? AND m.deleted = 0');
+    final where = StringBuffer(
+      'messages_fts MATCH ? AND m.deleted = 0 '
+      'AND m.id NOT IN (SELECT target_id FROM deleted_for_me)',
+    );
     final args = <Object?>[match];
     if (roomId != null) {
       where.write(' AND m.room_id = ?');
       args.add(roomId);
     }
+    // In the WHERE, ahead of the LIMIT: filtering the capped list afterwards
+    // would hide older matches from the sender behind newer ones from the
+    // other person.
+    if (from != null) {
+      where.write(' AND m.from_user = ?');
+      args.add(from);
+    }
     args.add(limit);
     // bm25() is negative (most-relevant most-negative). Blend a gentle recency
     // nudge (ts is epoch-ms ≈ 1.7e12, so ts/1e15 ≈ 0.0017) that only breaks
     // near-ties toward newer messages without overpowering relevance. Order
-    // ascending so the most-negative (best) score comes first.
+    // ascending so the most-negative (best) score comes first. The id breaks
+    // a same-millisecond tie the same way every time.
+    final orderBy = switch (order) {
+      SearchOrder.relevance => 'score ASC',
+      SearchOrder.newest => 'm.ts DESC, m.id DESC',
+    };
     final rows = await _db.rawQuery('''
       SELECT m.id, m.room_id, m.from_user, m.ts, m.body,
              snippet(messages_fts, 0, '<b>', '</b>', '…', 12) AS snip,
@@ -504,7 +841,7 @@ class SqliteMessageDb implements MessageDb {
       FROM messages_fts
       JOIN messages m ON m.rowid = messages_fts.rowid
       WHERE $where
-      ORDER BY score ASC
+      ORDER BY $orderBy
       LIMIT ?
     ''', args);
     return rows
@@ -563,6 +900,9 @@ class SqliteMessageDb implements MessageDb {
       );
       if (tomb.isNotEmpty) replyTo = null;
     }
+    // Nor quote one I deleted for me (only confirmed rows can be, so the
+    // server id is the one to match).
+    if (replyTo != null && await _isDeletedForMe(replyTo.id)) replyTo = null;
     final draft = ComposerDraft(text: r['body'] as String, replyTo: replyTo);
     return draft.isEmpty ? null : draft;
   }
@@ -593,7 +933,56 @@ class SqliteMessageDb implements MessageDb {
     await _db.delete('tombstones');
     await _db.delete('pending_edits');
     await _db.delete('drafts');
+    await _db.delete('deleted_for_me');
+    await _db.delete('media_uploads');
+    await _db.delete('pending_reads');
   }
+
+  @override
+  Future<List<MediaUpload>> uploads() async {
+    final rows = await _db.query('media_uploads', orderBy: 'created_at, rowid');
+    return [for (final r in rows) ?_uploadOf(r)];
+  }
+
+  static MediaUpload? _uploadOf(Map<String, Object?> r) =>
+      MediaUpload.fromContent(
+        MessageContent.decode(r['body'] as String),
+        clientMsgId: r['client_msg_id'] as String,
+        roomId: r['room_id'] as String,
+        createdAt: DateTime.fromMillisecondsSinceEpoch(
+          r['created_at'] as int,
+          isUtc: true,
+        ),
+        failed: r['failed'] == 1,
+      );
+
+  @override
+  Future<void> addUpload(MediaUpload upload) => _db.insert('media_uploads', {
+    'client_msg_id': upload.clientMsgId,
+    'room_id': upload.roomId,
+    'created_at': upload.createdAt.millisecondsSinceEpoch,
+    'body': upload.content.encode(),
+    'failed': upload.failed ? 1 : 0,
+  });
+
+  @override
+  Future<bool> updateUpload(MediaUpload upload) async =>
+      await _db.update(
+        'media_uploads',
+        {'body': upload.content.encode(), 'failed': upload.failed ? 1 : 0},
+        where: 'client_msg_id = ?',
+        whereArgs: [upload.clientMsgId],
+      ) >
+      0;
+
+  @override
+  Future<bool> removeUpload(String clientMsgId) async =>
+      await _db.delete(
+        'media_uploads',
+        where: 'client_msg_id = ?',
+        whereArgs: [clientMsgId],
+      ) >
+      0;
 
   Future<void> _advanceHwm(String roomId, String id) async {
     await _db.rawInsert(
@@ -615,6 +1004,9 @@ class SqliteMessageDb implements MessageDb {
     'attachment': m.attachment == null
         ? null
         : jsonEncode(m.attachment!.toJson()),
+    'album': m.album.isEmpty
+        ? null
+        : jsonEncode([for (final d in m.album) d.toJson()]),
     'link_preview': m.linkPreview == null
         ? null
         : jsonEncode(m.linkPreview!.toJson()),
@@ -623,7 +1015,15 @@ class SqliteMessageDb implements MessageDb {
     'deleted': 0,
     'edited': m.edited ? 1 : 0,
     'reply_to': _encodeReply(m.replyTo),
+    'channel_update': m.channelUpdate?.encode(),
+    'raw_body': m.unsupportedBody,
   };
+
+  static List<AttachmentDescriptor> _decodeAlbum(Object? column) => [
+    if (column != null)
+      for (final d in jsonDecode(column as String) as List)
+        AttachmentDescriptor.fromJson(d as Map<String, Object?>),
+  ];
 
   /// JSON column codec for a [ReplyRef] (message rows and drafts share it).
   static String? _encodeReply(ReplyRef? r) =>
@@ -647,6 +1047,7 @@ class SqliteMessageDb implements MessageDb {
         : AttachmentDescriptor.fromJson(
             jsonDecode(r['attachment'] as String) as Map<String, Object?>,
           ),
+    album: _decodeAlbum(r['album']),
     linkPreview: r['link_preview'] == null
         ? null
         : LinkPreview.fromJson(
@@ -657,7 +1058,15 @@ class SqliteMessageDb implements MessageDb {
         .map((k, v) => MapEntry(k, v as String)),
     edited: (r['edited'] as int? ?? 0) == 1,
     replyTo: _decodeReply(r['reply_to']),
+    channelUpdate: _decodeChannelUpdate(r['channel_update']),
+    unsupportedBody: r['raw_body'] as String?,
   );
+
+  static ChannelUpdateContent? _decodeChannelUpdate(Object? column) {
+    if (column == null) return null;
+    final c = MessageContent.decode(column as String);
+    return c is ChannelUpdateContent ? c : null;
+  }
 }
 
 /// Opened lazily on first read; overridable in tests with [MessageDb.test].

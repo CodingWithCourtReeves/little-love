@@ -105,6 +105,19 @@ void main() {
     expect(container.read(messageStoreProvider('roomA')).length, 1);
   });
 
+  test('reconcile drops the sending copy when a replay brought the message '
+      'first', () {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final store = container.read(messageStoreProvider('roomA').notifier);
+    store.add(_msg('uuid-echo', 'first'));
+    store.add(_msg('ULID-real', 'first'));
+    store.reconcile('uuid-echo', _msg('ULID-real', 'first'));
+    final out = container.read(messageStoreProvider('roomA')).single;
+    expect(out.id, 'ULID-real');
+    expect(out.clientMsgId, 'uuid-echo');
+  });
+
   test('reconcile falls back to append when no echo exists', () {
     final container = ProviderContainer();
     addTearDown(container.dispose);
@@ -287,6 +300,30 @@ void main() {
     // ...then a later add of that id (by the same author) is dropped on the spot.
     store.add(_msg('m1', 'one'));
     expect(container.read(messageStoreProvider('r1')), isEmpty);
+  });
+
+  test('setAll given the rows already shown keeps one of each, a send still on '
+      'its way included', () {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final store = c.read(messageStoreProvider('room1').notifier)
+      ..add(_msg('m1', 'one'))
+      ..add(
+        Msg(
+          id: 'c1',
+          clientMsgId: 'c1',
+          from: 'me',
+          to: 'room1',
+          body: 'waiting',
+          ts: DateTime.utc(2027),
+          sendStatus: SendStatus.sending,
+        ),
+      );
+    store.setAll([...c.read(messageStoreProvider('room1'))]);
+    expect(c.read(messageStoreProvider('room1')).map((m) => m.id), [
+      'm1',
+      'c1',
+    ]);
   });
 
   test('setAll filters out tombstoned ids', () {
@@ -567,5 +604,121 @@ void main() {
     final out = container.read(messageStoreProvider('r1')).single;
     expect(out.body, 'hi (fixed)');
     expect(out.replyTo!.id, 'orig');
+  });
+
+  group('delete for me', () {
+    Msg fromKaitlyn(String id) => Msg(
+      id: id,
+      from: 'kaitlyn',
+      to: 'court',
+      body: 'hers',
+      ts: DateTime.utc(2026, 6, 9, 17, 0),
+    );
+
+    test('deleteForMe removes any message, including the partner\'s', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final store = container.read(messageStoreProvider('r1').notifier);
+      store.add(_msg('m1', 'mine'));
+      store.add(fromKaitlyn('m2'));
+
+      store.deleteForMe('m2');
+      store.deleteForMe('m1');
+
+      expect(container.read(messageStoreProvider('r1')), isEmpty);
+    });
+
+    test('a deleted-for-me message stays gone when it replays', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final store = container.read(messageStoreProvider('r1').notifier);
+      store.add(fromKaitlyn('m1'));
+      store.deleteForMe('m1');
+
+      store.add(fromKaitlyn('m1'));
+      store.setAll([fromKaitlyn('m1'), _msg('m2', 'kept')]);
+
+      expect(
+        container.read(messageStoreProvider('r1')).map((m) => m.id).toList(),
+        ['m2'],
+      );
+    });
+
+    test('a late self-copy echo cannot bring back a deleted-for-me send', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final store = container.read(messageStoreProvider('r1').notifier);
+      store.add(_msg('ULID-real', 'mine'));
+      store.deleteForMe('ULID-real');
+
+      store.reconcile('cmid-1', _msg('ULID-real', 'mine'));
+
+      expect(container.read(messageStoreProvider('r1')), isEmpty);
+    });
+
+    test('a seeded deleted-for-me id stays out when it replays after a '
+        'relaunch', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final store = container.read(messageStoreProvider('r1').notifier);
+      store.seedDeletedForMe(['m1']);
+
+      store.add(fromKaitlyn('m1'));
+      store.add(fromKaitlyn('m2'));
+
+      expect(
+        container.read(messageStoreProvider('r1')).map((m) => m.id).toList(),
+        ['m2'],
+      );
+    });
+
+    test('an edit to a deleted-for-me message is dropped, not deferred', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final store = container.read(messageStoreProvider('r1').notifier);
+      store.add(fromKaitlyn('m1'));
+      store.deleteForMe('m1');
+
+      store.applyEdit('m1', requestedBy: 'kaitlyn', text: 'new words');
+
+      expect(container.read(messageStoreProvider('r1')), isEmpty);
+    });
+
+    test('deleteForMe is idempotent and a no-op for an unknown id', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final store = container.read(messageStoreProvider('r1').notifier);
+      store.add(_msg('m1', 'one'));
+
+      store.deleteForMe('nope');
+      store.deleteForMe('m1');
+      store.deleteForMe('m1');
+
+      expect(container.read(messageStoreProvider('r1')), isEmpty);
+    });
+  });
+
+  test('loading the saved history keeps a send that is still on its way', () {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final store = container.read(messageStoreProvider('r1').notifier);
+    Msg msg(String id, {String? clientMsgId}) => Msg(
+      id: id,
+      from: 'court',
+      to: 'r1',
+      body: id,
+      ts: DateTime.utc(2027),
+      clientMsgId: clientMsgId,
+      sendStatus: clientMsgId == null ? SendStatus.sent : SendStatus.sending,
+    );
+    store
+      ..add(msg('cli-1', clientMsgId: 'cli-1'))
+      ..add(msg('old'))
+      ..setAll([msg('a'), msg('b')]);
+    expect(container.read(messageStoreProvider('r1')).map((m) => m.id), [
+      'a',
+      'b',
+      'cli-1',
+    ]);
   });
 }

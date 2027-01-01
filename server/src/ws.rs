@@ -25,19 +25,21 @@ use crate::invites::{
     create_invite_record, default_expiry, lookup_invite, mark_consumed, qr_png_base64,
     room_for_invite, InviteState,
 };
+use crate::notify::{send_unread, spawn_push, PushReason, Target};
 use crate::profiles::{profile_for_account, upsert_profile};
-use crate::push::{PushMessage, PushSender, SendOutcome};
-use crate::push_tokens::{delete_token, delete_token_value, tokens_for_account, upsert_token};
+use crate::push::{PushAlert, PushMessage, PushSender, SendOutcome};
+use crate::push_tokens::{delete_token, delete_token_value, upsert_token};
 use crate::rooms::{
-    account_id_by_username, create_room_with_members, is_member, leave_room,
-    list_rooms_for_account, members_for_room, partner_account_id_for, partner_username_for,
-    rename_room, room_detail, set_partner_link, CreateRoomError, Member, MonogamyError, PairError,
+    account_id_by_username, create_room_with_members, delete_room_unless_last, is_member,
+    leave_room, list_rooms_for_account, members_for_room, partner_account_id_for,
+    partner_username_for, rename_room, room_detail, set_partner_link, CreateRoomError,
+    DeleteRoomOutcome, Member, MonogamyError, PairError,
 };
 use crate::routing::Routing;
-use crate::store::{MessageRow, Store};
+use crate::store::{MessageRow, Store, Unsend};
 use crate::wire::{
     error_codes, AuthClientFrame, AuthServerFrame, IdentifyPayload, Member as WireMember,
-    PendingInvite, RoomClientFrame, RoomServerFrame,
+    PendingInvite, RoomClientFrame, RoomServerFrame, SendNotify,
 };
 use littlelove_crypto::invite::{decode_code, generate_invite, sha256};
 use littlelove_crypto::sig::{
@@ -51,8 +53,10 @@ const MAX_ROOM_NAME_CHARS: usize = 64;
 /// bound, not a product limit.
 const MAX_SEND_RECIPIENTS: usize = 16;
 /// Hard cap on per-recipient ciphertext (base64). 96 KiB fits a long text
-/// message OR a `kind:"file"` envelope whose inline thumbnail is ~5–15 KB
-/// (base64-expanded). Full file bytes never travel in the body — they go to R2.
+/// message OR a `kind:"file"` envelope with an inline thumbnail of up to 30 KiB
+/// (~71 KiB once encoded; see app/lib/attachment/thumbnail.dart). The app mirrors
+/// this as `SendFrame.maxBodyBytes`. Full file bytes never travel in the body —
+/// they go to R2.
 const MAX_BODY_BYTES: usize = 98_304;
 /// Hard cap on a single attachment upload (raw plaintext bytes). 256 MiB,
 /// single presigned PUT, one-shot client-side AEAD (spec §4). Lowered from
@@ -82,6 +86,8 @@ pub struct AppState {
     /// Call invites held for callees not yet (re)connected — delivered when the
     /// callee's WS comes up (e.g. after a VoIP-push cold start).
     pub pending_calls: Arc<crate::calls::PendingCalls>,
+    /// Unread counts and pushes: their order and their retries.
+    pub notify: Arc<crate::notify::Notify>,
 }
 
 /// WSS close code for auth failures (spec §3.3 step 6).
@@ -192,8 +198,14 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         let rooms = match list_rooms_for_account(store.pool(), me.id).await {
             Ok(rows) => rows.into_iter().map(|r| r.into_wire()).collect::<Vec<_>>(),
             Err(e) => {
-                warn!("list_rooms_for_account failed: {e}");
-                Vec::new()
+                // Never send an empty list in place of a failed read: the app
+                // purges any local room missing from `Rooms` (a deleted
+                // channel), so an empty list would wipe every chat on the
+                // phone. Drop the connection instead; the app reconnects with
+                // backoff.
+                warn!(username = %me.username, "list_rooms_for_account failed: {e}");
+                state.routing.unregister(&me.username, &tx).await;
+                return;
             }
         };
         let _ = tx.send(RoomServerFrame::Rooms { rooms });
@@ -210,6 +222,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     // Call invites trigger a VoIP push to the partner; gate them like TURN so a
     // misbehaving client can't spam-ring (or drain) the partner's device.
     let mut call_rl = WindowRateLimiter::new(TURN_RL_WINDOW, TURN_RL_MAX);
+    // Deleting a room is a DB transaction plus a fan-out to both partners.
+    let mut delete_rl = WindowRateLimiter::new(DELETE_RL_WINDOW, DELETE_RL_MAX);
     // First tick after a full interval (not immediately) so we never ping a
     // client the instant it connects.
     let mut ping =
@@ -275,8 +289,16 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     room_id,
                     bodies,
                     client_msg_id,
+                    notify,
+                    unsends,
                 }) => {
-                    handle_send(&state, &me, &room_id, bodies, client_msg_id, &tx).await;
+                    let send = IncomingSend {
+                        bodies,
+                        client_msg_id,
+                        notify,
+                        unsends,
+                    };
+                    handle_send(&state, &me, &room_id, send, &tx).await;
                 }
                 Ok(RoomClientFrame::CreateRoom {
                     name,
@@ -289,6 +311,14 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 }
                 Ok(RoomClientFrame::LeaveRoom { room_id }) => {
                     handle_leave_room(&state, &me, &room_id, &tx).await;
+                }
+                Ok(RoomClientFrame::DeleteRoom { room_id }) => {
+                    if delete_rl.allow() {
+                        handle_delete_room(&state, &me, &room_id, &tx).await;
+                    } else {
+                        warn!(username = %me.username, room_id = %room_id, "delete rate limit hit");
+                        send_room_error(&tx, error_codes::RATE_LIMITED, &room_id);
+                    }
                 }
                 Ok(RoomClientFrame::MarkRead {
                     room_id,
@@ -323,7 +353,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                             .await;
                     } else {
                         warn!(username = %me.username, "upload rate limit hit");
-                        send_error(&tx, error_codes::RATE_LIMITED, "");
+                        send_upload_error(&tx, error_codes::RATE_LIMITED, request_id);
                     }
                 }
                 Ok(RoomClientFrame::RequestDownload { blob_key }) => {
@@ -428,10 +458,54 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     info!(username = %me.username, "client disconnected");
 }
 
+/// An error about one named room, carrying its id so a client waiting on that
+/// request (the delete sheet) can tell it from another frame's error.
+fn send_room_error(tx: &mpsc::UnboundedSender<RoomServerFrame>, code: &str, room_id: &str) {
+    let _ = tx.send(RoomServerFrame::Error {
+        code: code.to_string(),
+        message: String::new(),
+        room_id: Some(room_id.to_string()),
+        client_msg_id: None,
+        request_id: None,
+    });
+}
+
 fn send_error(tx: &mpsc::UnboundedSender<RoomServerFrame>, code: &str, message: &str) {
     let _ = tx.send(RoomServerFrame::Error {
         code: code.to_string(),
         message: message.to_string(),
+        room_id: None,
+        client_msg_id: None,
+        request_id: None,
+    });
+}
+
+/// An error about one `Send`, naming the message it refuses. It leaves out the
+/// room: the delete sheet takes any error naming its room for its own answer.
+fn send_refusal(
+    tx: &mpsc::UnboundedSender<RoomServerFrame>,
+    code: &str,
+    message: &str,
+    client_msg_id: Uuid,
+) {
+    let _ = tx.send(RoomServerFrame::Error {
+        code: code.to_string(),
+        message: message.to_string(),
+        room_id: None,
+        client_msg_id: Some(client_msg_id),
+        request_id: None,
+    });
+}
+
+/// An error about one `RequestUpload`, naming it, so the app can tell a file the
+/// server will never take from one to try again later.
+fn send_upload_error(tx: &mpsc::UnboundedSender<RoomServerFrame>, code: &str, request_id: Uuid) {
+    let _ = tx.send(RoomServerFrame::Error {
+        code: code.to_string(),
+        message: String::new(),
+        room_id: None,
+        client_msg_id: None,
+        request_id: Some(request_id),
     });
 }
 
@@ -700,7 +774,8 @@ async fn notify_call(
             token: t.apns_token.clone(),
             environment: t.environment.clone(),
             room_id: room_id.to_string(),
-            badge: 0,
+            alert: PushAlert::Message,
+            badge: None,
             push_type: crate::push::PushKind::Voip,
             call_id: Some(call_id.to_string()),
             video,
@@ -1023,6 +1098,33 @@ async fn handle_subscribe(
         Ok(_) => {}
         Err(e) => warn!("read backfill: read_sent_message_ids failed: {e}"),
     }
+
+    // The other direction: what *I* have read here, so the app can restore its
+    // unread marker if it lost it. Also not filtered by `since_message_id`, since
+    // a marker lost on the device is unrelated to which messages it holds.
+    match store.newest_read_incoming_ts(room_id, me.id).await {
+        Ok(Some(read_up_to)) => {
+            let _ = tx.send(RoomServerFrame::ReadMarker {
+                room_id: room_id.to_string(),
+                read_up_to,
+            });
+        }
+        Ok(None) => {}
+        Err(e) => warn!("read marker: newest_read_incoming_ts failed: {e}"),
+    }
+
+    // Last, once everything it counts has been queued. Sent even at 0: this
+    // phone may have missed hearing that another one read everything.
+    send_unread(state, me_in_room(me, room_id), None).await;
+}
+
+/// Me, as someone to tell about my own unread count in `room_id`.
+fn me_in_room(me: &AccountRecord, room_id: &str) -> Target {
+    Target {
+        account_id: me.id,
+        username: me.username.clone(),
+        room_id: room_id.to_string(),
+    }
 }
 
 async fn handle_mark_read(
@@ -1059,10 +1161,14 @@ async fn handle_mark_read(
             return;
         }
     };
+    let lowered_count = flipped.iter().any(|row| row.counts);
     // Group the just-read ids by sender, then relay one Read frame per sender.
     let mut by_sender: HashMap<i64, Vec<String>> = HashMap::new();
-    for (id, from_account_id) in flipped {
-        by_sender.entry(from_account_id).or_default().push(id);
+    for row in flipped {
+        by_sender
+            .entry(row.from_account_id)
+            .or_default()
+            .push(row.id);
     }
     for (from_account_id, message_ids) in by_sender {
         let sender = match lookup_full_account_by_id(store, from_account_id).await {
@@ -1075,6 +1181,16 @@ async fn handle_mark_read(
             reader: me.username.clone(),
         };
         state.routing.deliver(&sender, frame).await;
+    }
+    // Answer even when nothing flipped: the app repeats a read until it hears
+    // back, and the first answer may have been lost with its connection.
+    let read_up_to = Some(up_to_message_id.to_string());
+    send_unread(state, me_in_room(me, room_id), read_up_to).await;
+    // For my phones that aren't connected, and for this one if the message's own
+    // push lands after the read. Only when something changed: a repeated read
+    // mustn't keep pushing.
+    if lowered_count {
+        spawn_push(state, me.id, room_id, PushReason::CountLowered);
     }
 }
 
@@ -1276,38 +1392,52 @@ async fn announce_presence_on_disconnect(state: &AppState, me: &AccountRecord) {
     }
 }
 
+/// What a `Send` frame carries besides its room.
+struct IncomingSend {
+    bodies: HashMap<String, String>,
+    client_msg_id: Uuid,
+    notify: SendNotify,
+    unsends: Option<String>,
+}
+
 async fn handle_send(
     state: &AppState,
     me: &AccountRecord,
     room_id: &str,
-    bodies: HashMap<String, String>,
-    client_msg_id: Uuid,
+    send: IncomingSend,
     tx: &mpsc::UnboundedSender<RoomServerFrame>,
 ) {
+    let IncomingSend {
+        bodies,
+        client_msg_id,
+        notify,
+        unsends,
+    } = send;
+    let refuse = |code: &str, message: &str| send_refusal(tx, code, message, client_msg_id);
     let store = match state.store.as_ref() {
         Some(s) => s,
         None => {
-            send_error(tx, "Internal", "store unavailable");
+            refuse("Internal", "store unavailable");
             return;
         }
     };
     if bodies.len() > MAX_SEND_RECIPIENTS {
-        send_error(tx, error_codes::BODY_TOO_LARGE, "too many recipients");
+        refuse(error_codes::BODY_TOO_LARGE, "too many recipients");
         return;
     }
     if bodies.values().any(|b| b.len() > MAX_BODY_BYTES) {
-        send_error(tx, error_codes::BODY_TOO_LARGE, "ciphertext too large");
+        refuse(error_codes::BODY_TOO_LARGE, "ciphertext too large");
         return;
     }
     match is_member(store.pool(), room_id, me.id).await {
         Ok(true) => {}
         Ok(false) => {
-            send_error(tx, error_codes::UNKNOWN_ROOM, "");
+            refuse(error_codes::UNKNOWN_ROOM, "");
             return;
         }
         Err(e) => {
             warn!("is_member failed: {e}");
-            send_error(tx, "Internal", "");
+            refuse("Internal", "");
             return;
         }
     }
@@ -1315,7 +1445,7 @@ async fn handle_send(
         Ok(m) => m,
         Err(e) => {
             warn!("members_for_room: {e}");
-            send_error(tx, "Internal", "");
+            refuse("Internal", "");
             return;
         }
     };
@@ -1336,12 +1466,13 @@ async fn handle_send(
         required.insert(self_key.clone());
     }
     if required != provided {
-        send_error(tx, error_codes::FAN_OUT_MISMATCH, "");
+        refuse(error_codes::FAN_OUT_MISMATCH, "");
         return;
     }
 
     let id = Ulid::new().to_string();
     let ts = Utc::now();
+    let counts = notify == SendNotify::Message;
     let mut rows = Vec::with_capacity(members.len() + 1);
     for m in &members {
         // Skip self here; the self-copy (if any) is stored separately below so
@@ -1361,6 +1492,7 @@ async fn handle_send(
             body: body.clone(),
             ts,
             read: false,
+            counts,
         });
     }
     if has_self_copy {
@@ -1373,14 +1505,28 @@ async fn handle_send(
                 body: body.clone(),
                 ts,
                 read: false,
+                counts,
             });
         }
     }
-    if let Err(e) = store.insert_many(&rows).await {
-        error!("store.insert_many failed: {e}");
-        send_error(tx, "Internal", "");
-        return;
-    }
+    let unsend = unsends.as_deref().map(|message_id| Unsend {
+        room_id,
+        sender_account_id: me.id,
+        message_id,
+    });
+    let unsent = match store.insert_many(&rows, unsend).await {
+        Ok(stopped_counting) => stopped_counting,
+        Err(e) => {
+            error!("store.insert_many failed: {e}");
+            refuse("Internal", "");
+            return;
+        }
+    };
+    let push = match notify {
+        SendNotify::Message => Some(PushReason::Message(id.clone())),
+        SendNotify::Reaction => Some(PushReason::Reaction(id.clone())),
+        SendNotify::Silent => unsent.then_some(PushReason::CountLowered),
+    };
     for m in &members {
         if m.account_id == me.id {
             continue;
@@ -1400,19 +1546,20 @@ async fn handle_send(
             client_msg_id: None,
         };
         state.routing.deliver(&m.username, frame).await;
-        // Always notify the recipient's registered devices. The app itself
-        // suppresses the banner when it's in the foreground (UNUserNotification
-        // willPresent → []), so a backgrounded or quit app gets a banner while an
-        // actively-open one stays silent. Gating on "no live WS session" missed
-        // the backgrounded case — iOS keeps the socket alive briefly, so the
-        // server saw a live session and skipped the push. Spawned so the APNs
-        // round-trip never blocks the sender's ack.
-        if let (Some(sender), Some(store)) = (state.push.clone(), state.store.clone()) {
-            let recipient_id = m.account_id;
-            let room = room_id.to_string();
-            tokio::spawn(async move {
-                notify_recipient(&sender, &store, recipient_id, &room).await;
-            });
+        if counts || unsent {
+            let recipient = Target {
+                account_id: m.account_id,
+                username: m.username.clone(),
+                room_id: room_id.to_string(),
+            };
+            // Not awaited: nothing is written to this socket until we return, the
+            // sender's echo included, and the app sends again what it never
+            // heard back about.
+            let state = state.clone();
+            tokio::spawn(async move { send_unread(&state, recipient, None).await });
+        }
+        if let Some(reason) = push.clone() {
+            spawn_push(state, m.account_id, room_id, reason);
         }
     }
     // Echo the self-copy live to every open session for the sender, carrying
@@ -1440,14 +1587,21 @@ async fn handle_send(
 /// upload on a slow mobile link; far under R2's 7-day max.
 const PRESIGN_TTL: Duration = Duration::from_secs(600);
 
+/// Deleting a channel is rare (a person typing its name to confirm), so a
+/// handful a minute is generous; the limit only stops a client hammering the
+/// DB with deletes of made-up ids.
+const DELETE_RL_WINDOW: Duration = Duration::from_secs(60);
+const DELETE_RL_MAX: usize = 5;
+
 /// Per-connection sliding-window rate limit on `RequestUpload`. Each grant
 /// inserts a row + mints a presigned PUT with no quota and (today) no reaper,
 /// so an unthrottled client could loop the frame to amass rows + uploaded
 /// objects. The WS read loop is sequential per connection, so this needs no
-/// locking. Generous enough that a real multi-file send (the client sends them
-/// sequentially) never trips it.
+/// locking. A photo takes two (itself and its preview) and the app sends them
+/// one by one, so this is a photo a second, kept up for a minute; past it the
+/// app waits and carries on.
 const UPLOAD_RL_WINDOW: Duration = Duration::from_secs(60);
-const UPLOAD_RL_MAX: usize = 60;
+const UPLOAD_RL_MAX: usize = 120;
 
 // Typing presence is chatty by design: the client re-asserts `typing:true` on a
 // ~3s heartbeat while composing, plus start/stop toggles, so a real user emits
@@ -1512,7 +1666,7 @@ async fn handle_request_upload(
     let (store, r2) = match (state.store.as_ref(), state.r2.as_ref()) {
         (Some(s), Some(r)) => (s, r),
         _ => {
-            send_error(tx, error_codes::R2_UNAVAILABLE, "");
+            send_upload_error(tx, error_codes::R2_UNAVAILABLE, request_id);
             return;
         }
     };
@@ -1524,18 +1678,18 @@ async fn handle_request_upload(
     // Until then MAX_ATTACHMENT_BYTES is advisory, not enforced. Tracked as a
     // follow-up alongside the orphan reaper / upload quota below.
     if byte_size <= 0 || byte_size > MAX_ATTACHMENT_BYTES {
-        send_error(tx, error_codes::BLOB_TOO_LARGE, "");
+        send_upload_error(tx, error_codes::BLOB_TOO_LARGE, request_id);
         return;
     }
     match is_member(store.pool(), room_id, me.id).await {
         Ok(true) => {}
         Ok(false) => {
-            send_error(tx, error_codes::UNKNOWN_ROOM, "");
+            send_upload_error(tx, error_codes::UNKNOWN_ROOM, request_id);
             return;
         }
         Err(e) => {
             warn!("is_member (upload): {e}");
-            send_error(tx, "Internal", "");
+            send_upload_error(tx, error_codes::INTERNAL, request_id);
             return;
         }
     }
@@ -1548,7 +1702,7 @@ async fn handle_request_upload(
     let blob_key = Ulid::new().to_string();
     if let Err(e) = insert_attachment(store.pool(), &blob_key, room_id, me.id, byte_size).await {
         error!("insert_attachment: {e}");
-        send_error(tx, "Internal", "");
+        send_upload_error(tx, error_codes::INTERNAL, request_id);
         return;
     }
     let url = r2.presign_put(&blob_key, PRESIGN_TTL);
@@ -1613,13 +1767,20 @@ async fn handle_create_room(
     let store = match state.store.as_ref() {
         Some(s) => s,
         None => {
-            send_error(tx, "Internal", "store unavailable");
+            send_error(tx, error_codes::INTERNAL, "store unavailable");
             return;
         }
     };
     let name = name.unwrap_or_default();
     if name.chars().count() > MAX_ROOM_NAME_CHARS {
-        send_error(tx, "BadName", "name too long");
+        send_error(tx, error_codes::BAD_NAME, "name too long");
+        return;
+    }
+    // An unnamed room reads as the partner chat, which can't be deleted, so
+    // refuse to make another. Pairing creates the real one through the invite
+    // path, not here.
+    if name.trim().is_empty() {
+        send_error(tx, error_codes::BAD_NAME, "name required");
         return;
     }
 
@@ -1633,7 +1794,7 @@ async fn handle_create_room(
             Ok(p) => p,
             Err(e) => {
                 warn!("partner_account_id_for (create_room): {e}");
-                send_error(tx, "Internal", "");
+                send_error(tx, error_codes::INTERNAL, "");
                 return;
             }
         }
@@ -1709,7 +1870,7 @@ async fn handle_rename_room(
     let store = match state.store.as_ref() {
         Some(s) => s,
         None => {
-            send_error(tx, "Internal", "store unavailable");
+            send_error(tx, error_codes::INTERNAL, "store unavailable");
             return;
         }
     };
@@ -1721,12 +1882,31 @@ async fn handle_rename_room(
         return;
     }
     if name.chars().count() > MAX_ROOM_NAME_CHARS {
-        send_error(tx, "BadName", "name too long");
+        send_room_error(tx, error_codes::BAD_NAME, room_id);
         return;
+    }
+    // A channel renamed to nothing would read as a second partner chat; the
+    // partner chat given a name would read as a channel, and could then be
+    // deleted. The partner can craft this frame, so refuse both here.
+    if name.trim().is_empty() {
+        send_room_error(tx, error_codes::BAD_NAME, room_id);
+        return;
+    }
+    match room_detail(store.pool(), room_id).await {
+        Ok(Some(d)) if d.name.is_empty() => {
+            send_room_error(tx, error_codes::PARTNER_CHAT_LOCKED, room_id);
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn!(room_id = %room_id, "room_detail (rename_room): {e}");
+            send_room_error(tx, error_codes::INTERNAL, room_id);
+            return;
+        }
     }
     if let Err(e) = rename_room(store.pool(), room_id, name).await {
         warn!("rename_room: {e}");
-        send_error(tx, "Internal", "");
+        send_error(tx, error_codes::INTERNAL, "");
         return;
     }
     let members = members_for_room(store.pool(), room_id)
@@ -1738,6 +1918,94 @@ async fn handle_rename_room(
     };
     for m in &members {
         state.routing.deliver(&m.username, frame.clone()).await;
+    }
+}
+
+/// Delete a channel for both partners. Only a member may, and never the
+/// partner chat (the unnamed room): a hidden button isn't enforcement, the
+/// partner can craft this frame. Every member gets `RoomDeleted` after the
+/// commit, the deleter included (it's their confirmation). No push says so (an
+/// offline partner learns from the next `Rooms` list), but anyone who had unread
+/// messages there gets the lower badge. Every error carries
+/// `room_id` so the deleter's sheet can match it.
+async fn handle_delete_room(
+    state: &AppState,
+    me: &AccountRecord,
+    room_id: &str,
+    tx: &mpsc::UnboundedSender<RoomServerFrame>,
+) {
+    let store = match state.store.as_ref() {
+        Some(s) => s,
+        None => {
+            send_room_error(tx, error_codes::INTERNAL, room_id);
+            return;
+        }
+    };
+    match is_member(store.pool(), room_id, me.id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            send_room_error(tx, error_codes::UNKNOWN_ROOM, room_id);
+            return;
+        }
+        // Not UnknownRoom: the app reads that as "already deleted".
+        Err(e) => {
+            warn!(room_id = %room_id, "is_member (delete_room): {e}");
+            send_room_error(tx, error_codes::INTERNAL, room_id);
+            return;
+        }
+    }
+    match room_detail(store.pool(), room_id).await {
+        Ok(Some(d)) if d.name.is_empty() => {
+            send_room_error(tx, error_codes::PARTNER_CHAT_LOCKED, room_id);
+            return;
+        }
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            send_room_error(tx, error_codes::UNKNOWN_ROOM, room_id);
+            return;
+        }
+        Err(e) => {
+            warn!(room_id = %room_id, "room_detail (delete_room): {e}");
+            send_room_error(tx, error_codes::INTERNAL, room_id);
+            return;
+        }
+    }
+    // Read before the delete: the cascade takes the member rows with it.
+    let members = match members_for_room(store.pool(), room_id).await {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(room_id = %room_id, "members_for_room (delete_room): {e}");
+            send_room_error(tx, error_codes::INTERNAL, room_id);
+            return;
+        }
+    };
+    let had_unread = match delete_room_unless_last(store.pool(), room_id, me.id).await {
+        Ok(DeleteRoomOutcome::Deleted { had_unread }) => had_unread,
+        Ok(DeleteRoomOutcome::LastRoom) => {
+            send_room_error(tx, error_codes::LAST_ROOM, room_id);
+            return;
+        }
+        Ok(DeleteRoomOutcome::NotFound) => {
+            send_room_error(tx, error_codes::UNKNOWN_ROOM, room_id);
+            return;
+        }
+        Err(e) => {
+            warn!(room_id = %room_id, "delete_room: {e}");
+            send_room_error(tx, error_codes::INTERNAL, room_id);
+            return;
+        }
+    };
+    let frame = RoomServerFrame::RoomDeleted {
+        room_id: room_id.to_string(),
+        deleted_by: me.username.clone(),
+    };
+    for m in &members {
+        state.routing.deliver(&m.username, frame.clone()).await;
+        // Its unread messages are gone with it. No `Unread` frame: there's no
+        // room left to have a count.
+        if had_unread.contains(&m.account_id) {
+            spawn_push(state, m.account_id, room_id, PushReason::CountLowered);
+        }
     }
 }
 
@@ -1778,53 +2046,6 @@ async fn handle_leave_room(
             continue;
         }
         state.routing.deliver(&m.username, frame.clone()).await;
-    }
-}
-
-/// Fan a single content-free push out to every registered device of an offline
-/// recipient, deleting any token APNs reports as permanently dead.
-async fn notify_recipient(
-    sender: &Arc<dyn PushSender>,
-    store: &Store,
-    recipient_account_id: i64,
-    room_id: &str,
-) {
-    let tokens = match tokens_for_account(store.pool(), recipient_account_id).await {
-        Ok(t) => t,
-        Err(e) => {
-            warn!("push: tokens_for_account failed: {e}");
-            return;
-        }
-    };
-    // Total unread → the app-icon badge. Best-effort: a count error shouldn't
-    // block the notification, so fall back to 0.
-    let badge = store
-        .unread_count(recipient_account_id)
-        .await
-        .unwrap_or(0)
-        .max(0) as u32;
-    for t in tokens {
-        let msg = PushMessage {
-            token: t.apns_token.clone(),
-            environment: t.environment.clone(),
-            room_id: room_id.to_string(),
-            badge,
-            push_type: crate::push::PushKind::Alert,
-            call_id: None,
-            video: false,
-        };
-        let outcome = sender.send(&msg).await;
-        tracing::debug!(
-            "push: sent account={recipient_account_id} env={} badge={badge} outcome={outcome:?}",
-            t.environment
-        );
-        if let SendOutcome::DropToken = outcome {
-            if let Err(e) =
-                delete_token_value(store.pool(), recipient_account_id, &t.apns_token).await
-            {
-                warn!("push: delete_token_value failed: {e}");
-            }
-        }
     }
 }
 

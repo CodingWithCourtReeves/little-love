@@ -8,11 +8,13 @@ import 'package:littlelove/attachment/staged_attachment.dart';
 import 'package:littlelove/conversation/composer_draft.dart';
 import 'package:littlelove/conversation/conversation_page.dart';
 import 'package:littlelove/conversation/draft_autosave.dart';
+import 'package:littlelove/conversation/draft_preview_state.dart';
 import 'package:littlelove/conversation/message_db.dart';
 import 'package:littlelove/conversation/message_store.dart';
 import 'package:littlelove/conversation/reply_ref.dart';
 import 'package:littlelove/identity/account_local.dart';
 import 'package:littlelove/identity/providers.dart';
+import 'package:littlelove/inbox/inbox_state.dart';
 import 'package:littlelove/inbox/room.dart';
 import 'package:littlelove/theme/app_palette.dart';
 import 'package:littlelove/wire/frames.dart';
@@ -33,6 +35,13 @@ Room _room() => Room(
       x25519PubBase64: 'DDD',
     ),
   ],
+  createdAt: DateTime.utc(2026, 6, 13),
+);
+
+Room _other() => Room(
+  roomId: 'r2',
+  name: '',
+  members: _room().members,
   createdAt: DateTime.utc(2026, 6, 13),
 );
 
@@ -92,6 +101,7 @@ void main() {
     void Function(String id, String text)? onEdit,
     List<StagedAttachment> pick = const [],
     List<String>? sentMedia,
+    FutureOr<bool> mediaSends = true,
   }) async {
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -102,11 +112,12 @@ void main() {
             room: _room(),
             selfUsername: 'me',
             onSend: onSend ?? (_, _) {},
-            onReact: (_, _) {},
+            onReact: (_, _, _) {},
             onEdit: onEdit ?? (_, _) {},
             onPickMedia: () async => pick,
             onSendMedia: (items, caption, _) async {
               sentMedia?.add('${items.length}:$caption');
+              return mediaSends;
             },
           ),
         ),
@@ -151,6 +162,49 @@ void main() {
     await leaveRoom(tester, c);
     await openRoom(tester, c);
     expect(composerText(tester), 'half a thought');
+  });
+
+  testWidgets('a half-typed draft is not saved once the room has left the '
+      'inbox (its channel was deleted)', (tester) async {
+    final db = await freshDb();
+    final c = containerFor(db);
+    c.read(inboxStateProvider.notifier).setRooms([_room(), _other()]);
+    await openRoom(tester, c);
+
+    // Typing, still inside the debounce, when the channel goes away.
+    await tester.enterText(find.byKey(const Key('composer')), 'half a thou');
+    await tester.pump(DraftAutosave.defaultDelay ~/ 4);
+    c.read(inboxStateProvider.notifier).removeRoom('r1');
+    await tester.pump(DraftAutosave.defaultDelay * 2);
+    await leaveRoom(tester, c);
+
+    expect(await db.draftFor('r1'), isNull);
+  });
+
+  testWidgets('a saved draft reaches the home-list preview, and sending '
+      'clears it', (tester) async {
+    final db = await freshDb();
+    final c = containerFor(db);
+    await openRoom(tester, c);
+
+    await tester.enterText(find.byKey(const Key('composer')), 'oat milk');
+    await tester.pump(DraftAutosave.defaultDelay * 2);
+    expect(c.read(draftPreviewProvider('r1')), 'oat milk');
+
+    await tester.tap(find.byKey(const Key('composer-send')));
+    await tester.pumpAndSettle();
+    expect(c.read(draftPreviewProvider('r1')), isNull);
+  });
+
+  testWidgets('the draft flushed on leaving the room reaches the preview '
+      '(the write lands after the page is gone)', (tester) async {
+    final db = await freshDb();
+    final c = containerFor(db);
+    await openRoom(tester, c);
+
+    await tester.enterText(find.byKey(const Key('composer')), 'quick exit');
+    await leaveRoom(tester, c);
+    expect(c.read(draftPreviewProvider('r1')), 'quick exit');
   });
 
   testWidgets('leaving the room mid-typing still saves the draft', (
@@ -400,8 +454,9 @@ void main() {
     expect(composerText(tester), 'keep me');
   });
 
-  testWidgets('sending staged media while offline keeps the tray and caption '
-      'and says why, instead of silently dropping them', (tester) async {
+  testWidgets('staged media sends while offline too: it waits in the chat', (
+    tester,
+  ) async {
     final db = await freshDb();
     final c = containerFor(db, online: false);
     final sent = <String>[];
@@ -411,14 +466,69 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('composer')), 'look!');
     await tester.tap(find.byKey(const Key('composer-send')));
-    await tester.pump();
+    await tester.pumpAndSettle();
 
-    expect(sent, isEmpty);
-    expect(find.byKey(const Key('staging-tray')), findsOneWidget);
+    expect(sent, ['1:look!']);
+    expect(find.byKey(const Key('staging-tray')), findsNothing);
+  });
+
+  testWidgets('when none of the staged media could be sent, the caption comes '
+      'back', (tester) async {
+    final db = await freshDb();
+    final c = containerFor(db);
+    await openRoom(
+      tester,
+      c,
+      pick: [_video('broken.mp4')],
+      sentMedia: [],
+      mediaSends: false,
+    );
+
+    await tester.tap(find.byKey(const Key('composer-attach')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('composer')), 'look!');
+    await tester.tap(find.byKey(const Key('composer-send')));
+    await tester.pumpAndSettle();
+
     expect(composerText(tester), 'look!');
-    expect(find.byKey(const Key('offline-media-snackbar')), findsOneWidget);
     await tester.pump(DraftAutosave.defaultDelay * 2);
     expect((await db.draftFor('r1'))!.text, 'look!');
+  });
+
+  testWidgets('a caption that comes back during an edit waits until the edit '
+      'ends', (tester) async {
+    final db = await freshDb();
+    final c = containerFor(db);
+    c.read(messageStoreProvider('r1').notifier).add(mine('srv-1', 'typo', 0));
+    final sends = Completer<bool>();
+    await openRoom(
+      tester,
+      c,
+      pick: [_video('broken.mp4')],
+      mediaSends: sends.future,
+    );
+    await tester.tap(find.byKey(const Key('composer-attach')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('composer')), 'look!');
+    await tester.tap(find.byKey(const Key('composer-send')));
+    await tester.pumpAndSettle();
+    await startEditing(tester, 'typo');
+    sends.complete(false);
+    await tester.pumpAndSettle();
+    expect(composerText(tester), 'typo');
+    await tester.tap(find.byKey(const Key('edit-cancel')));
+    await tester.pumpAndSettle();
+    expect(composerText(tester), 'look!');
+  });
+
+  testWidgets('VoiceOver can name the send button', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final c = containerFor(await freshDb());
+    await openRoom(tester, c);
+    await tester.enterText(find.byKey(const Key('composer')), 'hi');
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('Send'), findsOneWidget);
+    semantics.dispose();
   });
 
   testWidgets('online, staged media sends and the tray clears', (tester) async {

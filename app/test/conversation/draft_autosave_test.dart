@@ -100,6 +100,22 @@ void main() {
     });
   });
 
+  test('close drops a pending save, and later saves do nothing (the room '
+      'was deleted)', () {
+    fakeAsync((async) {
+      final db = _RecordingDb();
+      final saver = DraftAutosave(db: Future.value(db), roomId: 'r1');
+      saver.schedule(() => const ComposerDraft(text: 'half'));
+      saver.close();
+      async.elapse(delay * 2);
+      saver.flush(const ComposerDraft(text: 'half a thought'));
+      saver.schedule(() => const ComposerDraft(text: 'more'));
+      async.elapse(delay * 2);
+      expect(db.writes, 0);
+      expect(db.drafts, isEmpty);
+    });
+  });
+
   test('load returns the saved draft for the room', () {
     fakeAsync((async) {
       final db = _RecordingDb();
@@ -124,6 +140,42 @@ void main() {
       saver.clear();
       async.flushMicrotasks();
       expect(loaded, isNull);
+      saver.dispose();
+    });
+  });
+
+  test('onWritten reports each saved draft, including the delete on send', () {
+    fakeAsync((async) {
+      final db = _RecordingDb();
+      final reported = <String>[];
+      final saver = DraftAutosave(
+        db: Future.value(db),
+        roomId: 'r1',
+        onWritten: (d) => reported.add(d.text),
+      );
+      saver.flush(const ComposerDraft(text: 'oat milk'));
+      // Reported after the write, not synchronously from flush().
+      expect(reported, isEmpty);
+      async.flushMicrotasks();
+      expect(reported, ['oat milk']);
+      saver.clear();
+      async.flushMicrotasks();
+      expect(reported, ['oat milk', '']);
+      saver.dispose();
+    });
+  });
+
+  test('onWritten is not called when the db is unavailable', () {
+    fakeAsync((async) {
+      var calls = 0;
+      final saver = DraftAutosave(
+        db: Future.value(null),
+        roomId: 'r1',
+        onWritten: (_) => calls++,
+      );
+      saver.flush(const ComposerDraft(text: 'x'));
+      async.flushMicrotasks();
+      expect(calls, 0);
       saver.dispose();
     });
   });

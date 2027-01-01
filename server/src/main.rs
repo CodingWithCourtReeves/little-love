@@ -135,6 +135,7 @@ async fn main() -> Result<()> {
         turn: cfg.turn.clone(),
         http,
         pending_calls,
+        notify: std::sync::Arc::new(littlelove_api::notify::Notify::default()),
     };
     let app = Router::new()
         .route("/health", get(health))

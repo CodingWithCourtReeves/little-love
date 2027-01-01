@@ -14,7 +14,7 @@
 ///     on the next launch an opted-out user never initializes the SDK at all.
 ///
 /// We use the **pure-Dart `sentry` package**, not `sentry_flutter`: it has no
-/// native iOS dependency, so it keeps our iOS 13 deployment target and adds no
+/// native iOS dependency, so it doesn't tie our iOS deployment target and adds no
 /// native crash handler, screenshots, view-hierarchy capture, or native
 /// auto-breadcrumbs (each of which is a plaintext leak vector on this app). The
 /// cost is that hard native crashes aren't captured; per the issue, the leak

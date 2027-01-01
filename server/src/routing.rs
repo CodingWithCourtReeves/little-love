@@ -74,6 +74,9 @@ mod tests {
         RoomServerFrame::Error {
             code: error_codes::UNKNOWN_ROOM.into(),
             message: "".into(),
+            room_id: None,
+            client_msg_id: None,
+            request_id: None,
         }
     }
 

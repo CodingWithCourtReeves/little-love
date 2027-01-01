@@ -1,13 +1,13 @@
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../app_lock/app_lock_settings.dart';
 import '../../attachment/attachment_descriptor.dart';
+import '../../attachment/square_image.dart';
 import '../../conversation/room_key_cache.dart';
 import '../../diagnostics/crash_reporting.dart';
 import '../../identity/account_local.dart';
@@ -24,7 +24,7 @@ import '../../wire/live_connection.dart';
 
 /// Personal settings, reached by tapping your own avatar on the home screen:
 /// set an E2EE avatar + display name (synced to your partner), pick a chat
-/// wallpaper, see your immutable handle, and sign out.
+/// wallpaper, choose the Face ID lock, see your immutable handle, and sign out.
 class ProfileScreen extends ConsumerStatefulWidget {
   const ProfileScreen({super.key});
 
@@ -136,6 +136,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               const SizedBox(height: 12),
               const WallpaperPicker(),
               const Divider(height: 32),
+              _sectionLabel('PRIVACY'),
+              const _AppLockSettings(),
+              const Divider(height: 32),
               _sectionLabel('YOUR HANDLE'),
               ListTile(
                 contentPadding: EdgeInsets.zero,
@@ -231,7 +234,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     // if it fails, that's the real failure.
     try {
       final raw = await picked.readAsBytes();
-      final squared = _squareJpeg(raw, 512);
+      final squared = squareJpeg(raw);
       final dir = await getApplicationDocumentsDirectory();
       final path =
           '${dir.path}/avatar_${DateTime.now().millisecondsSinceEpoch}.jpg';
@@ -268,26 +271,6 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
       synced ? 'Photo updated' : 'Photo updated — will sync when connected',
     );
     if (mounted) setState(() => _busy = false);
-  }
-
-  /// Center-crop to a square and resize to [size]², encoded as JPEG.
-  Uint8List _squareJpeg(Uint8List bytes, int size) {
-    final decoded = img.decodeImage(bytes);
-    if (decoded == null) throw const FormatException('undecodable image');
-    final side = decoded.width < decoded.height
-        ? decoded.width
-        : decoded.height;
-    final x = (decoded.width - side) ~/ 2;
-    final y = (decoded.height - side) ~/ 2;
-    final cropped = img.copyCrop(
-      decoded,
-      x: x,
-      y: y,
-      width: side,
-      height: side,
-    );
-    final resized = img.copyResize(cropped, width: size, height: size);
-    return Uint8List.fromList(img.encodeJpg(resized, quality: 88));
   }
 
   /// Upload the avatar (via the shared, retry-able helper) and publish the full
@@ -369,5 +352,49 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(SnackBar(content: Text(message)));
+  }
+}
+
+/// The Face ID switch and, while it's on, how long the app may be away before
+/// it asks again.
+class _AppLockSettings extends ConsumerWidget {
+  const _AppLockSettings();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final settings = ref.watch(appLockSettingsProvider);
+    final notifier = ref.read(appLockSettingsProvider.notifier);
+    return Column(
+      children: [
+        SwitchListTile(
+          key: const Key('profile-app-lock'),
+          contentPadding: EdgeInsets.zero,
+          value: settings.enabled,
+          onChanged: notifier.setEnabled,
+          title: const Text('Require Face ID'),
+          subtitle: const Text(
+            'Ask for Face ID or your passcode to open Little Love. Your chats '
+            'are hidden whenever you leave the app.',
+          ),
+        ),
+        if (settings.enabled)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Lock'),
+            trailing: DropdownButton<LockAfter>(
+              key: const Key('profile-app-lock-after'),
+              value: settings.lockAfter,
+              underline: const SizedBox.shrink(),
+              onChanged: (v) {
+                if (v != null) notifier.setLockAfter(v);
+              },
+              items: [
+                for (final v in LockAfter.values)
+                  DropdownMenuItem(value: v, child: Text(v.label)),
+              ],
+            ),
+          ),
+      ],
+    );
   }
 }

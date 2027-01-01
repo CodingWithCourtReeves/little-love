@@ -27,19 +27,27 @@ class IncomingBannerHost extends ConsumerStatefulWidget {
 
 class _IncomingBannerHostState extends ConsumerState<IncomingBannerHost>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl =
-      AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 240),
-      )..addStatusListener((s) {
-        // Once the slide-out finishes, drop the banner from the tree.
-        if (s == AnimationStatus.dismissed && mounted) {
-          setState(() => _current = null);
-        }
-      });
+  late final AnimationController _ctrl;
 
   Timer? _autoDismiss;
   IncomingBanner? _current;
+
+  @override
+  void initState() {
+    super.initState();
+    // Here, not where it's declared: with no banner ever shown, dispose would
+    // be its first use, too late to create it.
+    _ctrl =
+        AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 240),
+        )..addStatusListener((s) {
+          // Once the slide-out finishes, drop the banner from the tree.
+          if (s == AnimationStatus.dismissed && mounted) {
+            setState(() => _current = null);
+          }
+        });
+  }
 
   @override
   void dispose() {

@@ -8,6 +8,18 @@ use async_trait::async_trait;
 /// the message, and we deliberately don't show content).
 pub const PUSH_TITLE: &str = "Little Love";
 pub const PUSH_BODY: &str = "💜 Your partner sent you a message";
+pub const PUSH_REACTION_BODY: &str = "💜 Your partner reacted to a message";
+
+/// What an alert push shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushAlert {
+    /// "Your partner sent you a message", with sound.
+    Message,
+    /// "Your partner reacted to a message", with sound.
+    Reaction,
+    /// Nothing but the new badge number: an unsend lowered it.
+    BadgeOnly,
+}
 
 /// Which kind of push this is. Alert = a visible message banner; Voip = a
 /// data-only PushKit wake that must surface a CallKit incoming call on the
@@ -25,8 +37,12 @@ pub struct PushMessage {
     pub token: String,
     pub environment: String,
     pub room_id: String,
-    /// Recipient's total unread count → the app-icon badge. Ignored for Voip.
-    pub badge: u32,
+    /// What to show. Ignored for Voip.
+    pub alert: PushAlert,
+    /// Recipient's total unread count → the app-icon badge. `None` when it
+    /// couldn't be counted: the push then leaves the badge as it is, where a
+    /// made-up 0 would clear it. Ignored for Voip.
+    pub badge: Option<u32>,
     /// Alert (message banner) or Voip (CallKit wake).
     pub push_type: PushKind,
     /// Carried as custom data on a Voip push so the client ties the CallKit UI
@@ -77,11 +93,23 @@ pub fn classify(code: u16, reason: Option<&str>) -> SendOutcome {
 }
 
 use a2::{
-    Client, ClientConfig, DefaultNotificationBuilder, Endpoint, NotificationBuilder,
-    NotificationOptions,
+    request::payload::Payload, Client, ClientConfig, DefaultNotificationBuilder, Endpoint,
+    NotificationBuilder, NotificationOptions,
 };
 use std::sync::Arc;
 use tracing::warn;
+
+/// How long APNs gets to answer one request. It normally takes well under a
+/// second, and an account's other pushes wait meanwhile. A late success costs at
+/// most a repeat, which replaces the first banner (same collapse id).
+const APNS_TIMEOUT_SECS: u64 = 5;
+
+fn client_config(endpoint: Endpoint) -> ClientConfig {
+    ClientConfig {
+        request_timeout_secs: Some(APNS_TIMEOUT_SECS),
+        ..ClientConfig::new(endpoint)
+    }
+}
 
 /// `a2`-backed APNs transport. Holds one HTTP/2 client per environment so a
 /// couple's mixed sandbox/production tokens both work from a single sender.
@@ -96,12 +124,8 @@ impl ApnsSender {
     pub fn new(cfg: &crate::config::ApnsConfig) -> anyhow::Result<Self> {
         let mk = |endpoint: Endpoint| -> anyhow::Result<Client> {
             let mut pem = cfg.key_p8.as_bytes();
-            let client = Client::token(
-                &mut pem,
-                &cfg.key_id,
-                &cfg.team_id,
-                ClientConfig::new(endpoint),
-            )?;
+            let client =
+                Client::token(&mut pem, &cfg.key_id, &cfg.team_id, client_config(endpoint))?;
             Ok(client)
         };
         Ok(Self {
@@ -129,29 +153,58 @@ impl ApnsSender {
     }
 }
 
+/// The collapse id for an alert, so a burst in one room shows as one banner
+/// (the badge still climbs) instead of N identical rows. A reaction has its own,
+/// or it would replace an unread message's banner. A badge-only push has none:
+/// under the message's id it could take that banner away.
+///
+/// A room id is a 26-char ULID, so this stays well under APNs' 64 bytes.
+fn collapse_id(alert: PushAlert, room_id: &str) -> Option<String> {
+    match alert {
+        PushAlert::Message => Some(room_id.to_string()),
+        PushAlert::Reaction => Some(format!("{room_id}:reaction")),
+        PushAlert::BadgeOnly => None,
+    }
+}
+
+/// The APNs payload for an alert push, without its custom data. Split from
+/// `send` so what reaches the phone can be tested without a network.
+fn alert_payload<'a>(
+    msg: &'a PushMessage,
+    topic: &'a str,
+    collapse_id: Option<&'a str>,
+) -> Payload<'a> {
+    let options = NotificationOptions {
+        apns_topic: Some(topic),
+        apns_push_type: Some(apns_push_type(PushKind::Alert)),
+        // .ok() degrades to no collapsing if the id is ever too long.
+        apns_collapse_id: collapse_id.and_then(|id| a2::CollapseId::new(id).ok()),
+        ..Default::default()
+    };
+    let mut builder = DefaultNotificationBuilder::new();
+    if let Some(badge) = msg.badge {
+        builder = builder.set_badge(badge);
+    }
+    let body = match msg.alert {
+        PushAlert::Message => PUSH_BODY,
+        PushAlert::Reaction => PUSH_REACTION_BODY,
+        PushAlert::BadgeOnly => return builder.build(msg.token.as_str(), options),
+    };
+    builder
+        .set_title(PUSH_TITLE)
+        .set_body(body)
+        .set_sound("default")
+        .set_mutable_content()
+        .build(msg.token.as_str(), options)
+}
+
 #[async_trait]
 impl PushSender for ApnsSender {
     async fn send(&self, msg: &PushMessage) -> SendOutcome {
+        let collapse_id = collapse_id(msg.alert, &msg.room_id);
         let mut payload = match msg.push_type {
             PushKind::Alert => {
-                let options = NotificationOptions {
-                    apns_topic: Some(self.topic_for(PushKind::Alert)),
-                    apns_push_type: Some(apns_push_type(PushKind::Alert)),
-                    // Coalesce a burst in the same room into one banner (the badge
-                    // still climbs) instead of stacking N identical "your partner
-                    // sent…" rows. room_id is a 26-char ULID, well under the
-                    // 64-byte limit, so new() always succeeds; .ok() degrades
-                    // gracefully if that ever changes.
-                    apns_collapse_id: a2::CollapseId::new(msg.room_id.as_str()).ok(),
-                    ..Default::default()
-                };
-                DefaultNotificationBuilder::new()
-                    .set_title(PUSH_TITLE)
-                    .set_body(PUSH_BODY)
-                    .set_sound("default")
-                    .set_badge(msg.badge)
-                    .set_mutable_content()
-                    .build(msg.token.as_str(), options)
+                alert_payload(msg, self.topic_for(PushKind::Alert), collapse_id.as_deref())
             }
             PushKind::Voip => {
                 // Data-only wake: no alert/sound/badge. iOS requires a distinct
@@ -235,6 +288,87 @@ mod tests {
             SendOutcome::Transient
         ));
         assert!(matches!(classify(500, None), SendOutcome::Transient));
+    }
+
+    /// The JSON and options APNs would get for one alert push.
+    fn alert_push(alert: PushAlert, badge: Option<u32>) -> (serde_json::Value, Option<String>) {
+        let msg = PushMessage {
+            token: "TOKEN".into(),
+            environment: "sandbox".into(),
+            room_id: "01JROOM".into(),
+            alert,
+            badge,
+            push_type: PushKind::Alert,
+            call_id: None,
+            video: false,
+        };
+        let id = collapse_id(alert, &msg.room_id);
+        let payload = alert_payload(&msg, "topic", id.as_deref());
+        assert!(matches!(
+            payload.options.apns_push_type,
+            Some(a2::PushType::Alert)
+        ));
+        let sent_id = payload
+            .options
+            .apns_collapse_id
+            .as_ref()
+            .map(|c| c.value.to_string());
+        (serde_json::to_value(&payload).unwrap(), sent_id)
+    }
+
+    #[test]
+    fn a_message_push_has_text_sound_and_badge() {
+        let (json, id) = alert_push(PushAlert::Message, Some(3));
+        assert_eq!(json["aps"]["alert"]["title"], PUSH_TITLE);
+        assert_eq!(json["aps"]["alert"]["body"], PUSH_BODY);
+        assert_eq!(json["aps"]["sound"], "default");
+        assert_eq!(json["aps"]["badge"], 3);
+        assert_eq!(json["aps"]["mutable-content"], 1);
+        assert_eq!(id.as_deref(), Some("01JROOM"));
+    }
+
+    #[test]
+    fn a_reaction_push_has_its_own_text_and_does_not_replace_the_message() {
+        let (json, id) = alert_push(PushAlert::Reaction, Some(3));
+        assert_eq!(
+            json["aps"]["alert"]["body"],
+            "💜 Your partner reacted to a message"
+        );
+        assert_eq!(json["aps"]["sound"], "default");
+        assert_eq!(json["aps"]["mutable-content"], 1);
+        assert_ne!(id, alert_push(PushAlert::Message, Some(3)).1);
+        assert!(id.is_some());
+    }
+
+    #[test]
+    fn a_badge_only_push_shows_and_plays_nothing() {
+        let (json, id) = alert_push(PushAlert::BadgeOnly, Some(0));
+        let aps = json["aps"].as_object().unwrap();
+        // 0 is sent, not left out: it's what clears the badge.
+        assert_eq!(aps["badge"], 0);
+        assert!(!aps.contains_key("alert"), "{json}");
+        assert!(!aps.contains_key("sound"), "{json}");
+        assert_ne!(json["aps"]["mutable-content"], 1);
+        assert_eq!(id, None);
+    }
+
+    #[test]
+    fn a_push_without_a_count_leaves_the_badge_alone() {
+        let (json, _) = alert_push(PushAlert::Message, None);
+        assert!(!json["aps"].as_object().unwrap().contains_key("badge"));
+        assert_eq!(json["aps"]["alert"]["body"], PUSH_BODY);
+    }
+
+    #[test]
+    fn a_reaction_collapse_id_fits_apns_64_bytes() {
+        let id = collapse_id(PushAlert::Reaction, &ulid::Ulid::new().to_string()).unwrap();
+        assert!(a2::CollapseId::new(&id).is_ok());
+    }
+
+    #[test]
+    fn apns_gets_five_seconds_to_answer() {
+        let config = client_config(Endpoint::Sandbox);
+        assert_eq!(config.request_timeout_secs, Some(5));
     }
 
     #[test]

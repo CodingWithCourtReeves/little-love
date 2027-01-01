@@ -1,6 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:littlelove/attachment/attachment_descriptor.dart';
+import 'package:littlelove/channel/channel_picture.dart';
 import 'package:littlelove/conversation/composer_draft.dart';
 import 'package:littlelove/conversation/link_preview.dart';
+import 'package:littlelove/conversation/message_content.dart';
 import 'package:littlelove/conversation/message_db.dart';
 import 'package:littlelove/conversation/reply_ref.dart';
 import 'package:littlelove/wire/message.dart';
@@ -438,11 +441,518 @@ void main() {
       expect(await db.draftFor('room1'), isNull);
     });
 
+    test('reconcile drops the sending copy when a replay brought the message '
+        'first', () async {
+      final db = await freshDb();
+      await db.upsert(msg('uuid-echo'), roomId: 'room1');
+      await db.upsert(msg('01A'), roomId: 'room1');
+      await db.reconcile('uuid-echo', msg('01A'));
+      expect((await db.messagesFor('room1')).single.id, '01A');
+    });
+
+    test('clear wipes reads waiting to be confirmed (sign-out)', () async {
+      final db = await freshDb();
+      await db.savePendingRead('room1', '01A');
+      expect(await db.pendingReads(), {'room1': '01A'});
+      await db.clear();
+      expect(await db.pendingReads(), isEmpty);
+    });
+
+    test('a v9 store upgrades and can save a read', () async {
+      final raw = await databaseFactoryFfi.openDatabase(
+        inMemoryDatabasePath,
+        options: OpenDatabaseOptions(
+          version: MessageDb.schemaVersion,
+          onCreate: MessageDb.onCreate,
+          singleInstance: false,
+        ),
+      );
+      addTearDown(raw.close);
+      await raw.execute('DROP TABLE pending_reads');
+      await MessageDb.onUpgrade(raw, 9, MessageDb.schemaVersion);
+      final db = MessageDb.test(raw);
+      await db.savePendingRead('room1', '01A');
+      expect(await db.pendingReads(), {'room1': '01A'});
+    });
+
     test('clear wipes drafts (sign-out)', () async {
       final db = await freshDb();
       await db.saveDraft('room1', const ComposerDraft(text: 'secret'));
       await db.clear();
       expect(await db.draftFor('room1'), isNull);
+    });
+  });
+
+  group('channel updates and hidden rows', () {
+    test('a channel_update row round-trips through the cache', () async {
+      final db = await freshDb();
+      await db.upsert(
+        Msg(
+          id: '01C',
+          from: 'court',
+          to: 'room1',
+          body: '',
+          ts: DateTime.utc(2026, 6, 24, 12),
+          channelUpdate: const ChannelUpdateContent(
+            picture: SymbolPicture(ChannelSymbol.heart, ChannelColor.rose),
+          ),
+        ),
+        roomId: 'room1',
+      );
+      final row = (await db.messagesFor('room1')).single;
+      final pic = row.channelUpdate!.picture! as SymbolPicture;
+      expect(pic.symbol, ChannelSymbol.heart);
+      expect(pic.color, ChannelColor.rose);
+      expect(row.isTimelineEvent, isTrue);
+    });
+
+    test(
+      'a hidden row keeps its raw plaintext and is not searchable',
+      () async {
+        final db = await freshDb();
+        const raw = '{"v":1,"kind":"poll"}';
+        await db.upsert(
+          Msg(
+            id: '01H',
+            from: 'court',
+            to: 'room1',
+            body: '',
+            ts: DateTime.utc(2026, 6, 24, 12),
+            unsupportedBody: raw,
+          ),
+          roomId: 'room1',
+        );
+        final row = (await db.messagesFor('room1')).single;
+        expect(row.unsupportedBody, raw);
+        expect(row.isHidden, isTrue);
+        expect(await db.search('poll', roomId: 'room1'), isEmpty);
+      },
+    );
+
+    test(
+      'upgrading a v5 cache adds the new columns and keeps old rows',
+      () async {
+        final raw = await databaseFactory.openDatabase(
+          inMemoryDatabasePath,
+          options: OpenDatabaseOptions(
+            version: MessageDb.schemaVersion,
+            onCreate: MessageDb.onCreate,
+          ),
+        );
+        addTearDown(raw.close);
+        final db = MessageDb.test(raw);
+        await db.upsert(msg('01A', body: 'old'), roomId: 'room1');
+        // Rewind to the v5 shape: no channel_update / raw_body columns.
+        await raw.execute('ALTER TABLE messages DROP COLUMN channel_update');
+        await raw.execute('ALTER TABLE messages DROP COLUMN raw_body');
+        await raw.setVersion(5);
+        await MessageDb.onUpgrade(raw, 5, 6);
+        final row = (await db.messagesFor('room1')).single;
+        expect(row.body, 'old');
+        expect(row.channelUpdate, isNull);
+        expect(row.unsupportedBody, isNull);
+      },
+    );
+  });
+
+  group('the search index stays consistent with unsent messages', () {
+    // The index holds only live rows. Removing a row it no longer holds damages
+    // it, and SQLite then reports "database disk image is malformed" on writes.
+    Future<(Database, MessageDb)> openRaw() async {
+      final raw = await databaseFactory.openDatabase(
+        inMemoryDatabasePath,
+        options: OpenDatabaseOptions(
+          version: MessageDb.schemaVersion,
+          onCreate: MessageDb.onCreate,
+          onUpgrade: MessageDb.onUpgrade,
+          singleInstance: false,
+        ),
+      );
+      addTearDown(raw.close);
+      return (raw, MessageDb.test(raw));
+    }
+
+    // Structure only: for an external-content table this doesn't compare the
+    // index with `messages`, so tests also check what search returns.
+    Future<void> expectIndexIntact(Database raw) => raw.execute(
+      "INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')",
+    );
+
+    test('a read receipt for an unsent message leaves it intact', () async {
+      final (raw, db) = await openRaw();
+      await db.upsert(msg('01A', body: 'unsent words'), roomId: 'room1');
+      await db.upsert(msg('01B', body: 'kept words'), roomId: 'room1');
+      await db.applyDelete('01A', requestedBy: 'alice');
+
+      // Reconnects keep re-sending the read state of my own sent messages,
+      // including ones I later unsent.
+      for (var i = 0; i < 5; i++) {
+        await db.markRead(['01A', '01B']);
+      }
+
+      await expectIndexIntact(raw);
+      final hits = await db.search('words');
+      expect(hits.map((h) => h.messageId), ['01B']);
+    });
+
+    test('an unsend replayed on reconnect leaves it intact', () async {
+      final (raw, db) = await openRaw();
+      await db.upsert(msg('01A', body: 'unsent words'), roomId: 'room1');
+      // Several, since the old trigger's first redundant update could succeed
+      // and only a later one failed.
+      for (var i = 0; i < 4; i++) {
+        await db.applyDelete('01A', requestedBy: 'alice');
+      }
+
+      await expectIndexIntact(raw);
+      expect(await db.search('unsent'), isEmpty);
+    });
+
+    test('deleting an unsent message for me leaves it intact', () async {
+      final (raw, db) = await openRaw();
+      await db.upsert(msg('01A', body: 'unsent words'), roomId: 'room1');
+      await db.applyDelete('01A', requestedBy: 'alice');
+      await db.deleteForMe('01A');
+
+      await expectIndexIntact(raw);
+    });
+
+    test('live messages still index, edit and search as before', () async {
+      final (raw, db) = await openRaw();
+      await db.upsert(msg('01A', body: 'before'), roomId: 'room1');
+      await db.applyEdit('01A', requestedBy: 'alice', text: 'after');
+      await db.markRead(['01A']);
+
+      await expectIndexIntact(raw);
+      expect((await db.search('after')).map((h) => h.messageId), ['01A']);
+      expect(await db.search('before'), isEmpty);
+    });
+
+    test('upgrading from v7 fixes a store with an unsent message', () async {
+      final (raw, db) = await openRaw();
+      // A v7 store: the triggers removed a row from the index on every update.
+      await raw.execute('DROP TRIGGER messages_ad');
+      await raw.execute('DROP TRIGGER messages_au');
+      await raw.execute('''
+        CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, body)
+            VALUES('delete', old.rowid, old.body);
+        END
+      ''');
+      await raw.execute('''
+        CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, body)
+            VALUES('delete', old.rowid, old.body);
+          INSERT INTO messages_fts(rowid, body)
+            SELECT new.rowid, new.body WHERE new.deleted = 0;
+        END
+      ''');
+      await db.upsert(msg('01A', body: 'unsent words'), roomId: 'room1');
+      await db.upsert(msg('01B', body: 'kept words'), roomId: 'room1');
+      await db.saveDraft('room1', const ComposerDraft(text: 'my draft'));
+      await db.applyDelete('01A', requestedBy: 'alice');
+      await expectLater(
+        db.markRead(['01A', '01B']),
+        throwsA(anything),
+        reason: 'the bug this upgrade fixes',
+      );
+
+      await MessageDb.onUpgrade(raw, 7, MessageDb.schemaVersion);
+
+      await db.markRead(['01A', '01B']);
+      await db.deleteForMe('01A');
+      await expectIndexIntact(raw);
+      // Nothing else is touched: no wipe, no replay.
+      expect((await db.search('words')).map((h) => h.messageId), ['01B']);
+      final kept = await db.messagesFor('room1');
+      expect(kept.map((m) => m.id), ['01B']);
+      expect(kept.single.sendStatus, SendStatus.read);
+      expect((await db.draftFor('room1'))?.text, 'my draft');
+    });
+
+    test('upgrading from v7 rebuilds the index from live rows only', () async {
+      final (raw, db) = await openRaw();
+      await db.upsert(msg('01A', body: 'unsent words'), roomId: 'room1');
+      await db.upsert(msg('01B', body: 'kept words'), roomId: 'room1');
+      await db.saveDraft('room1', const ComposerDraft(text: 'my draft'));
+      await db.applyDelete('01A', requestedBy: 'alice');
+      // The old triggers could leave the index out of step without failing.
+      // Put it out of step both ways: an entry for the unsent row, none for
+      // a live one.
+      await raw.execute(
+        'INSERT INTO messages_fts(rowid, body) '
+        "SELECT rowid, 'ghost' FROM messages WHERE id = '01A'",
+      );
+      await raw.execute(
+        "INSERT INTO messages_fts(messages_fts, rowid, body) "
+        "SELECT 'delete', rowid, body FROM messages WHERE id = '01B'",
+      );
+
+      await MessageDb.onUpgrade(raw, 7, MessageDb.schemaVersion);
+
+      Future<int> indexed(String term) async => (await raw.rawQuery(
+        'SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?',
+        [term],
+      )).length;
+      expect(await indexed('ghost'), 0);
+      expect(await indexed('unsent'), 0, reason: 'unsent text stays out');
+      expect(await indexed('kept'), 1);
+      expect((await db.search('kept')).map((h) => h.messageId), ['01B']);
+      // Only the index is rebuilt.
+      expect((await db.draftFor('room1'))?.text, 'my draft');
+      expect((await db.messagesFor('room1')).map((m) => m.id), ['01B']);
+    });
+
+    test(
+      'upgrading twice is safe, as a downgrade rewinds the version',
+      () async {
+        final (raw, db) = await openRaw();
+        await MessageDb.onUpgrade(raw, 7, MessageDb.schemaVersion);
+        await MessageDb.onUpgrade(raw, 7, MessageDb.schemaVersion);
+
+        await db.upsert(msg('01A', body: 'words'), roomId: 'room1');
+        await expectIndexIntact(raw);
+        expect(await db.search('words'), hasLength(1));
+      },
+    );
+  });
+
+  group('delete for me', () {
+    test('deleteForMe hides any message from messagesFor, including the '
+        'partner\'s', () async {
+      final db = await freshDb();
+      await db.upsert(msg('01A', from: 'alice'), roomId: 'room1');
+      await db.upsert(msg('01B', from: 'bob'), roomId: 'room1');
+      await db.upsert(msg('01C', from: 'bob'), roomId: 'room1');
+
+      await db.deleteForMe('01B');
+      await db.deleteForMe('01A');
+
+      expect((await db.messagesFor('room1')).map((m) => m.id), ['01C']);
+    });
+
+    test('a deleted-for-me message stays hidden when it replays', () async {
+      final db = await freshDb();
+      await db.upsert(msg('01A', from: 'bob'), roomId: 'room1');
+      await db.deleteForMe('01A');
+
+      await db.upsert(msg('01A', from: 'bob'), roomId: 'room1');
+
+      expect(await db.messagesFor('room1'), isEmpty);
+    });
+
+    test('deleteForMe removes the plaintext from the local cache, keeping '
+        'only the id', () async {
+      final raw = await databaseFactory.openDatabase(
+        inMemoryDatabasePath,
+        options: OpenDatabaseOptions(
+          version: MessageDb.schemaVersion,
+          onCreate: MessageDb.onCreate,
+        ),
+      );
+      addTearDown(raw.close);
+      final db = MessageDb.test(raw);
+      await db.upsert(
+        msg('01A', body: 'private', from: 'bob'),
+        roomId: 'room1',
+      );
+
+      await db.deleteForMe('01A');
+
+      expect(await raw.query('messages'), isEmpty);
+      expect(await db.deletedForMeIds(), {'01A'});
+    });
+
+    test('an edit to a deleted-for-me message stores nothing', () async {
+      final raw = await databaseFactory.openDatabase(
+        inMemoryDatabasePath,
+        options: OpenDatabaseOptions(
+          version: MessageDb.schemaVersion,
+          onCreate: MessageDb.onCreate,
+        ),
+      );
+      addTearDown(raw.close);
+      final db = MessageDb.test(raw);
+      await db.upsert(msg('01A', from: 'bob'), roomId: 'room1');
+      await db.deleteForMe('01A');
+
+      await db.applyEdit('01A', requestedBy: 'bob', text: 'new words');
+
+      expect(await raw.query('pending_edits'), isEmpty);
+      expect(await raw.query('messages'), isEmpty);
+    });
+
+    test('a replay of a deleted-for-me id still advances the high-water-'
+        'mark', () async {
+      final db = await freshDb();
+      await db.deleteForMe('01Z');
+      await db.upsert(msg('01Z', from: 'bob'), roomId: 'room1');
+      expect(await db.highWaterMark('room1'), '01Z');
+    });
+
+    test('a restored draft drops its reply chip once the quoted message was '
+        'deleted for me', () async {
+      final db = await freshDb();
+      await db.upsert(
+        msg('01Q', body: 'dinner?', from: 'bob'),
+        roomId: 'room1',
+      );
+      await db.saveDraft(
+        'room1',
+        const ComposerDraft(
+          text: 'yes',
+          replyTo: ReplyRef(
+            id: '01Q',
+            author: 'bob',
+            kind: 'text',
+            text: 'dinner?',
+          ),
+        ),
+      );
+
+      await db.deleteForMe('01Q');
+
+      final draft = await db.draftFor('room1');
+      expect(draft!.text, 'yes');
+      expect(draft.replyTo, isNull);
+    });
+
+    test('clear wipes deleted-for-me ids', () async {
+      final db = await freshDb();
+      await db.upsert(msg('01A'), roomId: 'room1');
+      await db.deleteForMe('01A');
+
+      await db.clear();
+      await db.upsert(msg('01A'), roomId: 'room1');
+
+      expect((await db.messagesFor('room1')).length, 1);
+    });
+
+    test('a v6 store upgrades and can delete for me', () async {
+      final raw = await databaseFactory.openDatabase(
+        inMemoryDatabasePath,
+        options: OpenDatabaseOptions(
+          version: MessageDb.schemaVersion,
+          onCreate: MessageDb.onCreate,
+        ),
+      );
+      addTearDown(raw.close);
+      // Rewind to the v6 shape: no deleted_for_me table.
+      await raw.execute('DROP TABLE deleted_for_me');
+      await raw.setVersion(6);
+      await MessageDb.onUpgrade(raw, 6, MessageDb.schemaVersion);
+
+      final db = MessageDb.test(raw);
+      await db.upsert(msg('01A'), roomId: 'room1');
+      await db.deleteForMe('01A');
+      expect(await db.messagesFor('room1'), isEmpty);
+    });
+  });
+
+  group('purge room (channel deleted)', () {
+    const photo = AttachmentDescriptor(
+      blobKey: 'blob-room1',
+      contentKeyB64: 'k',
+      nonceB64: 'n',
+      mime: 'image/jpeg',
+      filename: 'a.jpg',
+      size: 10,
+      width: 1,
+      height: 1,
+      durationMs: null,
+      thumbB64: '',
+    );
+    Msg inRoom(String id, String room, {String body = 'hello'}) => Msg(
+      id: id,
+      from: 'bob',
+      to: room,
+      body: body,
+      ts: DateTime.utc(2026, 6, 24, 12),
+    );
+
+    test(
+      'purgeRoom removes every trace of the room and nothing else',
+      () async {
+        final db = await freshDb();
+        await db.upsert(
+          inRoom('01A', 'room1', body: 'secret plan'),
+          roomId: 'room1',
+        );
+        await db.upsert(inRoom('01B', 'room1', body: 'other'), roomId: 'room1');
+        await db.upsert(
+          inRoom('01C', 'room2', body: 'secret garden'),
+          roomId: 'room2',
+        );
+        await db.saveDraft('room1', const ComposerDraft(text: 'half typed'));
+        await db.saveDraft('room2', const ComposerDraft(text: 'keep me'));
+        await db.applyDelete('01B', requestedBy: 'bob');
+        await db.deleteForMe('01A');
+        // A pending edit for a room1 message that isn't stored (raced ahead).
+        await db.applyEdit('01Z', requestedBy: 'bob', text: 'later');
+        await db.upsert(inRoom('01Z', 'room1'), roomId: 'room1');
+
+        await db.purgeRoom('room1');
+
+        expect(await db.messagesFor('room1'), isEmpty);
+        expect(await db.highWaterMark('room1'), isNull);
+        expect(await db.draftFor('room1'), isNull);
+        expect((await db.search('secret')).map((h) => h.messageId), ['01C']);
+        // 01A's row went with Delete for Me, so its id can't be tied to room1
+        // any more; it stays as a bare id (no plaintext, and the room is gone).
+        expect(await db.roomIds(), {'room2'});
+        // room2 untouched.
+        expect((await db.messagesFor('room2')).single.id, '01C');
+        expect((await db.draftFor('room2'))!.text, 'keep me');
+        expect(await db.highWaterMark('room2'), '01C');
+      },
+    );
+
+    test('purgeRoom returns the room\'s attachment descriptors', () async {
+      final db = await freshDb();
+      await db.upsert(
+        Msg(
+          id: '01P',
+          from: 'bob',
+          to: 'room1',
+          body: '',
+          ts: DateTime.utc(2026),
+          attachment: photo,
+        ),
+        roomId: 'room1',
+      );
+      await db.upsert(inRoom('01T', 'room1'), roomId: 'room1');
+
+      final gone = await db.purgeRoom('room1');
+
+      expect(gone.map((d) => d.blobKey), ['blob-room1']);
+    });
+
+    test('purgeRoom also returns a channel photo set in the room', () async {
+      final db = await freshDb();
+      await db.upsert(
+        Msg(
+          id: '01C',
+          from: 'bob',
+          to: 'room1',
+          body: '',
+          ts: DateTime.utc(2026),
+          channelUpdate: const ChannelUpdateContent(
+            picture: PhotoPicture(photo),
+          ),
+        ),
+        roomId: 'room1',
+      );
+
+      final gone = await db.purgeRoom('room1');
+
+      expect(gone.map((d) => d.blobKey), ['blob-room1']);
+    });
+
+    test('roomIds lists rooms with any local data', () async {
+      final db = await freshDb();
+      await db.upsert(inRoom('01A', 'room1'), roomId: 'room1');
+      await db.saveDraft('room3', const ComposerDraft(text: 'only a draft'));
+      expect(await db.roomIds(), {'room1', 'room3'});
     });
   });
 }

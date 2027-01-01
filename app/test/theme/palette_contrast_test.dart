@@ -42,6 +42,13 @@ void main() {
       );
     });
 
+    test('$name: the destructive button label clears body AA', () {
+      expect(
+        _contrast(p.onDestructiveFill, p.destructiveFill),
+        greaterThanOrEqualTo(aaBody),
+      );
+    });
+
     test('$name: accentUser on bgSurface clears accent-UI AA', () {
       expect(
         _contrast(p.accentUser, p.bgSurface),
@@ -61,6 +68,40 @@ void main() {
         _contrast(p.textPrimary, p.bubblePartnerBg),
         greaterThanOrEqualTo(aaBody),
       );
+    });
+
+    // In-chat search (#96) marks matches inside bubbles: a translucent tint on
+    // the others, a solid mark with its own text color on the current one.
+    test('$name: bubble text on the search tint clears body AA, both '
+        'bubbles', () {
+      expect(
+        _contrast(
+          p.bubbleUserText,
+          Color.alphaBlend(p.searchMatch, p.bubbleUserBg),
+        ),
+        greaterThanOrEqualTo(aaBody),
+      );
+      expect(
+        _contrast(
+          p.textPrimary,
+          Color.alphaBlend(p.searchMatch, p.bubblePartnerBg),
+        ),
+        greaterThanOrEqualTo(aaBody),
+      );
+    });
+
+    test('$name: the current search match clears body AA', () {
+      expect(
+        _contrast(p.searchMatchCurrentText, p.searchMatchCurrent),
+        greaterThanOrEqualTo(aaBody),
+      );
+    });
+
+    test('$name: channel swatch ink clears 4.5:1 on its tint', () {
+      expect(p.channelSwatches, hasLength(6));
+      for (final sw in p.channelSwatches) {
+        expect(_contrast(sw.ink, sw.tint), greaterThanOrEqualTo(aaBody));
+      }
     });
   }
 }

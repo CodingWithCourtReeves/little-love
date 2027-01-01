@@ -13,6 +13,7 @@ use littlelove_api::{
     accounts::{create_account, get_account_by_username},
     config::R2Config,
     invites::preview_invite,
+    notify::Notify,
     r2::R2Presigner,
     routing::Routing,
     store::Store,
@@ -68,7 +69,17 @@ pub fn build_app_with_push(
     store: Option<Store>,
     push: Option<std::sync::Arc<dyn littlelove_api::push::PushSender>>,
 ) -> Router {
-    let state = AppState {
+    router(app_state(store, push, Notify::default()))
+}
+
+/// The server's state, with its retry timings chosen by the test so retries
+/// don't take real seconds.
+pub fn app_state(
+    store: Option<Store>,
+    push: Option<std::sync::Arc<dyn littlelove_api::push::PushSender>>,
+    notify: Notify,
+) -> AppState {
+    AppState {
         routing: Routing::new(),
         store,
         r2: Some(test_presigner()),
@@ -76,7 +87,11 @@ pub fn build_app_with_push(
         turn: None,
         http: reqwest::Client::new(),
         pending_calls: std::sync::Arc::new(littlelove_api::calls::PendingCalls::new()),
-    };
+        notify: std::sync::Arc::new(notify),
+    }
+}
+
+pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/accounts", post(create_account))
         .route(
@@ -101,7 +116,11 @@ pub async fn spawn_server_with_push(
     store: Option<Store>,
     push: Option<std::sync::Arc<dyn littlelove_api::push::PushSender>>,
 ) -> SocketAddr {
-    let app = build_app_with_push(store, push);
+    spawn_app(build_app_with_push(store, push)).await
+}
+
+/// Serve `app` on a free local port.
+pub async fn spawn_app(app: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -290,6 +309,177 @@ pub async fn seed_couple_room(store: &Store) -> (i64, i64, String) {
             .unwrap();
     }
     (court_id, kait_id, room_id)
+}
+
+/// The base64 x25519 key `insert_account` gives `username`: the key its copy of
+/// a `Send` body goes under.
+pub fn x25519_b64(username: &str) -> String {
+    let mut x = [0u8; 32];
+    for (i, b) in username.bytes().enumerate().take(32) {
+        x[i] = b;
+    }
+    B64.encode(x)
+}
+
+/// `court` + `kaitlyn`, paired, with one shared room, and a server they can
+/// connect to. Nobody is connected yet.
+pub struct Couple {
+    pub store: Store,
+    pub addr: SocketAddr,
+    pub court_id: i64,
+    pub kait_id: i64,
+    pub room_id: String,
+}
+
+fn couple_key(username: &str) -> SigningKey {
+    SigningKey::from_bytes(&[username.len() as u8; 32])
+}
+
+impl Couple {
+    /// Truncates the database, then seeds it. `app` builds the server.
+    pub async fn with_app(app: impl FnOnce(Store) -> Router) -> Self {
+        let store = fresh_store().await;
+        for name in ["court", "kaitlyn"] {
+            insert_account(&store, name, &couple_key(name).verifying_key()).await;
+        }
+        let court_id = account_id(&store, "court").await;
+        let kait_id = account_id(&store, "kaitlyn").await;
+        littlelove_api::rooms::set_partner_link(store.pool(), court_id, kait_id)
+            .await
+            .unwrap();
+        let addr = spawn_app(app(store.clone())).await;
+        let mut couple = Self {
+            store,
+            addr,
+            court_id,
+            kait_id,
+            room_id: String::new(),
+        };
+        couple.room_id = couple.new_room("").await;
+        couple
+    }
+
+    pub async fn new() -> Self {
+        Self::with_app(|store| build_app(Some(store))).await
+    }
+
+    /// Another room the two of them share.
+    pub async fn new_room(&self, name: &str) -> String {
+        littlelove_api::rooms::create_room_with_members(
+            self.store.pool(),
+            self.court_id,
+            Some(self.kait_id),
+            name.to_string(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A new session for `username`, past its `Rooms` frame.
+    pub async fn connect(&self, username: &str) -> Ws {
+        let mut sock = handshake_as(self.addr, username, &couple_key(username)).await;
+        drain_rooms(&mut sock).await;
+        sock
+    }
+}
+
+async fn account_id(store: &Store, username: &str) -> i64 {
+    let (id,): (i64,) = sqlx::query_as("SELECT id FROM accounts WHERE username = $1")
+        .bind(username)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    id
+}
+
+/// Send one client frame.
+pub async fn send_json(sock: &mut Ws, frame: serde_json::Value) {
+    sock.send(WsMessage::Text(frame.to_string())).await.unwrap();
+}
+
+/// A `Send` from one of the couple, with a copy for each of them, plus whatever
+/// `labels` holds (`notify`, `unsends`). Waits for the sender's own copy, so
+/// the message is stored when this returns, and returns its id.
+pub async fn send_labelled(sock: &mut Ws, room_id: &str, labels: serde_json::Value) -> String {
+    let client_msg_id = uuid::Uuid::new_v4().to_string();
+    let mut frame = serde_json::json!({
+        "kind": "Send",
+        "room_id": room_id,
+        "bodies": { x25519_b64("court"): "ct", x25519_b64("kaitlyn"): "ct" },
+        "client_msg_id": client_msg_id,
+    });
+    for (key, value) in labels.as_object().unwrap() {
+        frame[key] = value.clone();
+    }
+    send_json(sock, frame).await;
+    let echo = next_frame(sock).await;
+    assert_eq!(echo["client_msg_id"], client_msg_id, "{echo}");
+    echo["id"].as_str().unwrap().to_string()
+}
+
+pub async fn mark_read(sock: &mut Ws, room_id: &str, up_to: &str) {
+    send_json(
+        sock,
+        serde_json::json!({ "kind": "MarkRead", "room_id": room_id, "up_to_message_id": up_to }),
+    )
+    .await;
+}
+
+/// The next frame must be this `Message`.
+pub async fn expect_message(sock: &mut Ws, id: &str) {
+    let f = next_frame(sock).await;
+    assert_eq!(f["kind"], "Message", "{f}");
+    assert_eq!(f["id"], id, "{f}");
+}
+
+/// The next frame must be exactly this `Unread`, extra fields included.
+pub async fn expect_unread(sock: &mut Ws, room_id: &str, count: i64, read_up_to: Option<&str>) {
+    let mut want = serde_json::json!({ "kind": "Unread", "room_id": room_id, "count": count });
+    if let Some(id) = read_up_to {
+        want["read_up_to"] = id.into();
+    }
+    assert_eq!(next_frame(sock).await, want);
+}
+
+/// Nothing (but presence and heartbeats) arrives for a while.
+pub async fn expect_silence(sock: &mut Ws) {
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(300), next_frame(sock)).await;
+    assert!(quiet.is_err(), "expected no frame, got {quiet:?}");
+}
+
+/// A second connection to the test database whose queries fail after 100 ms of
+/// waiting for a lock. With [`lock_messages`] a test can make counting fail.
+pub async fn impatient_store() -> Store {
+    let url = format!("{}?options=-c%20lock_timeout%3D100ms", db_url());
+    Store::connect(&url).await.unwrap()
+}
+
+/// Returns once some query on this database is waiting for a lock.
+pub async fn wait_until_a_query_is_blocked(store: &Store) {
+    for _ in 0..500 {
+        let (blocked,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        if blocked {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no query is waiting for a lock");
+}
+
+/// Make every other use of `messages` wait until the transaction ends.
+pub async fn lock_messages(store: &Store) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = store.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE messages IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
 }
 
 /// Sign the **domain-separated** ConsumeInvite input (spec §8.5.1) over the

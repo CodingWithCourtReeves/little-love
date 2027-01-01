@@ -4,6 +4,7 @@ import '../identity/keypair.dart';
 import '../inbox/room.dart';
 import '../pairing/encryption.dart';
 import '../wire/frames.dart';
+import 'message_content.dart';
 import 'room_key_cache.dart';
 
 /// Build the v0.3 `Send` wire frame for `plaintext` in `room`.
@@ -46,9 +47,13 @@ Future<SendFrame> buildSendFrame({
     );
     bodies[selfX25519] = await encryptOutgoing(selfKey, plaintext);
   }
+  // Labelled here, from the message itself, so no sender can forget to.
+  final content = MessageContent.decode(plaintext);
   return SendFrame(
     roomId: room.roomId,
     bodies: bodies,
     clientMsgId: clientMsgId ?? const Uuid().v4(),
+    notify: content.notify,
+    unsends: content is DeleteContent ? content.targetId : null,
   );
 }

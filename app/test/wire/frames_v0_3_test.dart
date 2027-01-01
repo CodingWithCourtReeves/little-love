@@ -114,6 +114,59 @@ void main() {
     expect(l['room_id'], '01J');
   });
 
+  test('DeleteRoomFrame serializes', () {
+    final d = const DeleteRoomFrame(roomId: '01J').toJson();
+    expect(d['kind'], 'DeleteRoom');
+    expect(d['room_id'], '01J');
+  });
+
+  test('RoomDeleted parses room_id and deleted_by', () {
+    final f = RoomServerFrame.fromJson(
+      jsonDecode('{"kind":"RoomDeleted","room_id":"01J","deleted_by":"court"}')
+          as Map<String, Object?>,
+    );
+    expect(f, isA<RoomDeletedFrame>());
+    f as RoomDeletedFrame;
+    expect(f.roomId, '01J');
+    expect(f.deletedBy, 'court');
+  });
+
+  test('Error parses an optional room_id', () {
+    final withRoom = RoomServerFrame.fromJson(
+      jsonDecode('{"kind":"Error","code":"PartnerChatLocked","room_id":"01J"}')
+          as Map<String, Object?>,
+    );
+    expect((withRoom as RoomErrorFrame).roomId, '01J');
+    expect(withRoom.code, 'PartnerChatLocked');
+
+    final without = RoomServerFrame.fromJson(
+      jsonDecode('{"kind":"Error","code":"RateLimited"}')
+          as Map<String, Object?>,
+    );
+    expect((without as RoomErrorFrame).roomId, isNull);
+  });
+
+  test('RoomErrorFrame names the refused upload when the server does', () {
+    final refused = RoomServerFrame.fromJson(
+      jsonDecode('{"kind":"Error","code":"BlobTooLarge","request_id":"r1"}')
+          as Map<String, Object?>,
+    );
+    expect((refused as RoomErrorFrame).requestId, 'r1');
+  });
+
+  test('RoomErrorFrame names the refused send when the server does', () {
+    final refused = RoomServerFrame.fromJson(
+      jsonDecode('{"kind":"Error","code":"BodyTooLarge","client_msg_id":"c1"}')
+          as Map<String, Object?>,
+    );
+    expect((refused as RoomErrorFrame).clientMsgId, 'c1');
+
+    final other = RoomServerFrame.fromJson(
+      jsonDecode('{"kind":"Error","code":"BadCode"}') as Map<String, Object?>,
+    );
+    expect((other as RoomErrorFrame).clientMsgId, isNull);
+  });
+
   test('MessageFrame parses read flag (defaults false)', () {
     final unread = RoomServerFrame.fromJson(
       jsonDecode(
@@ -183,6 +236,21 @@ void main() {
     expect(r.reader, 'kaitlyn');
   });
 
+  test('ReadMarkerFrame parses room and timestamp as UTC', () {
+    final f = RoomServerFrame.fromJson(
+      jsonDecode(
+            '{"kind":"ReadMarker","room_id":"01J",'
+            '"read_up_to":"2026-11-04T17:00:00.123456Z"}',
+          )
+          as Map<String, Object?>,
+    );
+    expect(f, isA<ReadMarkerFrame>());
+    final r = f as ReadMarkerFrame;
+    expect(r.roomId, '01J');
+    expect(r.readUpTo, DateTime.utc(2026, 11, 4, 17, 0, 0, 123, 456));
+    expect(r.readUpTo.isUtc, isTrue);
+  });
+
   test('MarkReadFrame serializes', () {
     final j = const MarkReadFrame(
       roomId: '01J',
@@ -191,5 +259,31 @@ void main() {
     expect(j['kind'], 'MarkRead');
     expect(j['room_id'], '01J');
     expect(j['up_to_message_id'], '01JZ');
+  });
+
+  test('SendFrame leaves out the label an older queued send lacks', () {
+    final json = const SendFrame(
+      roomId: 'r1',
+      bodies: {},
+      clientMsgId: 'a',
+    ).toJson();
+    expect(json.containsKey('notify'), isFalse);
+    expect(json.containsKey('unsends'), isFalse);
+  });
+
+  test('parses Unread, with and without the read it confirms', () {
+    final plain =
+        RoomServerFrame.fromJson({'kind': 'Unread', 'room_id': 'r', 'count': 3})
+            as UnreadFrame;
+    expect((plain.roomId, plain.count, plain.readUpTo), ('r', 3, null));
+    final reply =
+        RoomServerFrame.fromJson({
+              'kind': 'Unread',
+              'room_id': 'r',
+              'count': 0,
+              'read_up_to': '01J',
+            })
+            as UnreadFrame;
+    expect(reply.readUpTo, '01J');
   });
 }

@@ -4,6 +4,8 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:littlelove/attachment/attachment_descriptor.dart';
+import 'package:littlelove/attachment/media_upload.dart';
 import 'package:littlelove/conversation/link_preview.dart';
 import 'package:littlelove/conversation/composer_draft.dart';
 import 'package:littlelove/conversation/message_db.dart';
@@ -11,10 +13,12 @@ import 'package:littlelove/conversation/message_search.dart';
 import 'package:littlelove/identity/account_local.dart';
 import 'package:littlelove/identity/keystore.dart';
 import 'package:littlelove/identity/providers.dart';
+import 'package:littlelove/identity/sign_out.dart';
 import 'package:littlelove/inbox/inbox_state.dart';
 import 'package:littlelove/inbox/read_state_store.dart';
 import 'package:littlelove/outbox/outbox_store.dart';
 import 'package:littlelove/pairing/pairing_transport.dart';
+import 'package:littlelove/push/push_registration.dart';
 import 'package:littlelove/screens/auth/auth_gate.dart';
 import 'package:littlelove/wire/frames.dart';
 import 'package:littlelove/wire/live_connection.dart';
@@ -55,6 +59,22 @@ class _FakeReadStateStore implements ReadStateStore {
 /// under the widget-test binding.
 class _FakeMessageDb implements MessageDb {
   @override
+  Future<Map<String, String>> pendingReads() async => const {};
+  @override
+  Future<void> savePendingRead(String roomId, String upTo) async {}
+  @override
+  Future<void> removePendingRead(String roomId, String upTo) async {}
+
+  @override
+  Future<List<MediaUpload>> uploads() async => const [];
+  @override
+  Future<void> addUpload(MediaUpload upload) async {}
+  @override
+  Future<bool> updateUpload(MediaUpload upload) async => false;
+  @override
+  Future<bool> removeUpload(String clientMsgId) async => false;
+
+  @override
   Future<void> clear() async {}
   @override
   Future<void> upsert(Msg msg, {required String roomId}) async {}
@@ -65,7 +85,20 @@ class _FakeMessageDb implements MessageDb {
   @override
   Future<void> applyDelete(String t, {required String requestedBy}) async {}
   @override
-  Future<void> applyReaction(String t, String u, String e) async {}
+  Future<void> deleteForMe(String t) async {}
+  @override
+  Future<Set<String>> deletedForMeIds() async => const {};
+  @override
+  Future<Set<String>> roomIds() async => const {};
+  @override
+  Future<List<AttachmentDescriptor>> purgeRoom(String roomId) async => const [];
+  @override
+  Future<void> applyReaction(
+    String t,
+    String u,
+    String e, {
+    int photo = 0,
+  }) async {}
   @override
   Future<void> applyEdit(
     String t, {
@@ -81,7 +114,9 @@ class _FakeMessageDb implements MessageDb {
   Future<List<SearchHit>> search(
     String query, {
     String? roomId,
+    String? from,
     int limit = 50,
+    SearchOrder order = SearchOrder.relevance,
   }) async => const [];
   @override
   Future<ComposerDraft?> draftFor(String roomId) async => null;
@@ -179,6 +214,10 @@ void main() {
           ),
           pairingTransportProvider.overrideWithValue(_FakeTransport()),
           inboxSyncedProvider.overrideWith((ref) => true),
+          // Real file I/O never completes in the fake-async zone.
+          attachmentCacheWipeProvider.overrideWithValue(() async {}),
+          // No platform to unregister from.
+          pushUnregisterProvider.overrideWithValue(() async {}),
         ],
         child: const MaterialApp(home: AuthGate()),
       ),

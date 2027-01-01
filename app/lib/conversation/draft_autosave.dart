@@ -21,6 +21,7 @@ class DraftAutosave {
     required this._db,
     required this.roomId,
     this.delay = defaultDelay,
+    this.onWritten,
   });
 
   static const defaultDelay = Duration(milliseconds: 400);
@@ -29,8 +30,16 @@ class DraftAutosave {
   final String roomId;
   final Duration delay;
 
+  /// Called after each draft is durably saved (an empty one means it was
+  /// deleted), so the home list can show it. Runs after the db write, never
+  /// synchronously from [flush] or [clear].
+  final void Function(ComposerDraft draft)? onWritten;
+
   Timer? _timer;
   ComposerDraft Function()? _pending;
+
+  /// Set by [close]: the room is gone, so nothing more is saved for it.
+  bool _closed = false;
 
   /// What the db holds for [roomId] as far as we know (the last draft loaded or
   /// written), so an unchanged draft isn't re-written. Backgrounding alone
@@ -54,6 +63,7 @@ class DraftAutosave {
   /// reflects the composer at that moment (e.g. after the saved draft was
   /// restored into it) rather than a stale snapshot.
   void schedule(ComposerDraft Function() current) {
+    if (_closed) return;
     _pending = current;
     _timer?.cancel();
     _timer = Timer(delay, () => unawaited(flush()));
@@ -78,6 +88,15 @@ class DraftAutosave {
     return _write(const ComposerDraft(text: ''));
   }
 
+  /// The room was deleted: drop a pending save, and make every later
+  /// [schedule], [flush] and [clear] a no-op, so leaving the chat afterwards
+  /// can't write a draft back after the room's data was wiped.
+  void close() {
+    _closed = true;
+    _pending = null;
+    dispose();
+  }
+
   /// Cancel a pending save without writing it. Call [flush] first to keep it.
   void dispose() {
     _timer?.cancel();
@@ -85,16 +104,27 @@ class DraftAutosave {
   }
 
   Future<void> _write(ComposerDraft draft) async {
+    if (_closed) return;
     final sig = _signature(draft);
     if (sig == _lastWritten) return;
     // Claimed before the write so a duplicate issued meanwhile is skipped;
     // released on failure so the next attempt still writes.
     _lastWritten = sig;
     try {
-      await (await _db)?.saveDraft(roomId, draft);
+      final db = await _db;
+      if (db == null) return;
+      await db.saveDraft(roomId, draft);
     } catch (e, st) {
       _lastWritten = null;
       reportFault(e, st, context: 'draft_save');
+      return;
+    }
+    // Outside the try: the save succeeded, so a throwing listener must not
+    // un-claim it or be reported as a failed save.
+    try {
+      onWritten?.call(draft);
+    } catch (e, st) {
+      reportFault(e, st, context: 'draft_written_listener');
     }
   }
 

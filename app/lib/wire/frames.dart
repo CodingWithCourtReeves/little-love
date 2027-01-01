@@ -175,6 +175,11 @@ sealed class RoomServerFrame {
           roomId: json['room_id']! as String,
           username: json['username']! as String,
         );
+      case 'RoomDeleted':
+        return RoomDeletedFrame(
+          roomId: json['room_id'] as String,
+          deletedBy: json['deleted_by'] as String,
+        );
       case 'Message':
         return MessageFrame(
           id: json['id']! as String,
@@ -191,6 +196,17 @@ sealed class RoomServerFrame {
           roomId: json['room_id']! as String,
           messageIds: (json['message_ids']! as List<dynamic>).cast<String>(),
           reader: json['reader']! as String,
+        );
+      case 'ReadMarker':
+        return ReadMarkerFrame(
+          roomId: json['room_id'] as String,
+          readUpTo: DateTime.parse(json['read_up_to'] as String).toUtc(),
+        );
+      case 'Unread':
+        return UnreadFrame(
+          roomId: json['room_id'] as String,
+          count: json['count'] as int,
+          readUpTo: json['read_up_to'] as String?,
         );
       case 'Typing':
         return TypingFrame(
@@ -261,6 +277,9 @@ sealed class RoomServerFrame {
         return RoomErrorFrame(
           code: json['code']! as String,
           message: (json['message'] as String?) ?? '',
+          roomId: json['room_id'] as String?,
+          clientMsgId: json['client_msg_id'] as String?,
+          requestId: json['request_id'] as String?,
         );
       default:
         throw FormatException('unknown room server frame kind: $kind');
@@ -320,6 +339,16 @@ class MemberLeftFrame extends RoomServerFrame {
   final String username;
 }
 
+/// A channel was deleted for both partners. [deletedBy] is the authenticated
+/// deleter's username (mirrors `RoomServerFrame::RoomDeleted` in
+/// `server/src/wire.rs`), so each phone can tell its own delete from its
+/// partner's.
+class RoomDeletedFrame extends RoomServerFrame {
+  const RoomDeletedFrame({required this.roomId, required this.deletedBy});
+  final String roomId;
+  final String deletedBy;
+}
+
 class MessageFrame extends RoomServerFrame {
   const MessageFrame({
     required this.id,
@@ -365,10 +394,51 @@ class ReadFrame extends RoomServerFrame {
   final String reader;
 }
 
+/// Sent on Subscribe: when the newest message I've read in [roomId] was sent.
+/// Restores the local unread marker, which can be lost on the device. Mirrors
+/// `RoomServerFrame::ReadMarker` in server/src/wire.rs.
+class ReadMarkerFrame extends RoomServerFrame {
+  const ReadMarkerFrame({required this.roomId, required this.readUpTo});
+  final String roomId;
+  final DateTime readUpTo;
+}
+
+/// How many messages are unread in [roomId], by the server's count: the one
+/// the app-icon badge, the home list and push notifications all show. Mirrors
+/// `RoomServerFrame::Unread` in server/src/wire.rs.
+class UnreadFrame extends RoomServerFrame {
+  const UnreadFrame({required this.roomId, required this.count, this.readUpTo});
+  final String roomId;
+  final int count;
+
+  /// Set when this answers a [MarkReadFrame]: the id it read up to, now saved
+  /// by the server.
+  final String? readUpTo;
+}
+
 class RoomErrorFrame extends RoomServerFrame {
-  const RoomErrorFrame({required this.code, required this.message});
+  const RoomErrorFrame({
+    required this.code,
+    required this.message,
+    this.roomId,
+    this.clientMsgId,
+    this.requestId,
+  });
   final String code;
   final String message;
+
+  /// The room the failed request named, when the server set it (the delete
+  /// handler always does), so a caller waiting on one request can tell its
+  /// own error from another frame's. Null for older handlers.
+  final String? roomId;
+
+  /// The [SendFrame.clientMsgId] of the send this refuses. Null for an error
+  /// about anything else, and from a server that predates the field.
+  final String? clientMsgId;
+
+  /// The [RequestUploadFrame.requestId] of the upload this refuses. Null for an
+  /// error about anything else, and from a server that predates the field.
+  final String? requestId;
 }
 
 /// Relayed presence: [from] is composing (or stopped) in [roomId]. Transient —
@@ -529,23 +599,54 @@ class SubscribeFrame {
   };
 }
 
+/// What the partner's phone should make of a send. The server can't read a
+/// message, so the sender says whether it is one. Mirrors `notify` on
+/// `RoomClientFrame::Send` in server/src/wire.rs.
+enum SendNotify {
+  /// A conversation turn: counts as unread and shows a notification.
+  message,
+
+  /// Shows a notification but doesn't count as unread.
+  reaction,
+
+  /// Neither: an edit, an unsend, a call log row, a channel change.
+  silent,
+}
+
 class SendFrame {
   const SendFrame({
     required this.roomId,
     required this.bodies,
     required this.clientMsgId,
+    this.notify,
+    this.unsends,
   });
+
+  /// The longest body the server takes, per recipient. Mirrors MAX_BODY_BYTES
+  /// in server/src/ws.rs. A body is base64, so its length is its byte count.
+  static const maxBodyBytes = 98304;
+
   final String roomId;
 
   /// Map from recipient `x25519_pub_b64` to the addressed ciphertext.
   final Map<String, String> bodies;
   final String clientMsgId;
 
+  /// Null only for a send queued by a build that didn't label them; the server
+  /// takes that as [SendNotify.message].
+  final SendNotify? notify;
+
+  /// The server id of the message this send takes back, so it stops counting
+  /// as unread.
+  final String? unsends;
+
   Map<String, Object?> toJson() => <String, Object?>{
     'kind': 'Send',
     'room_id': roomId,
     'bodies': bodies,
     'client_msg_id': clientMsgId,
+    if (notify != null) 'notify': notify!.name,
+    if (unsends != null) 'unsends': unsends,
   };
 }
 
@@ -602,6 +703,18 @@ class LeaveRoomFrame {
 
   Map<String, Object?> toJson() => <String, Object?>{
     'kind': 'LeaveRoom',
+    'room_id': roomId,
+  };
+}
+
+/// Delete a channel for both partners. Answered with [RoomDeletedFrame] to
+/// both, or a [RoomErrorFrame] carrying this [roomId].
+class DeleteRoomFrame {
+  const DeleteRoomFrame({required this.roomId});
+  final String roomId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'kind': 'DeleteRoom',
     'room_id': roomId,
   };
 }

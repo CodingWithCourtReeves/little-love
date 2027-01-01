@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -8,20 +7,23 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../attachment/attachment_descriptor.dart';
-import '../../attachment/attachment_download.dart';
 import '../../attachment/attachment_upload.dart';
-import '../../attachment/attachment_viewer.dart';
+import '../../attachment/media_uploader.dart';
 import '../../audio/message_feedback.dart';
 import '../../attachment/file_crypto.dart';
 import '../../attachment/staged_attachment.dart';
-import '../../attachment/thumbnail.dart';
 import '../../audio/recorder_controller.dart';
-import '../../calling/call_controller.dart';
 import '../../conversation/conversation_page.dart';
 import '../../conversation/link_preview.dart';
 import '../../conversation/message_content.dart';
+import '../../conversation/message_db.dart';
 import '../../conversation/reply_ref.dart';
 import '../../conversation/message_store.dart';
+import '../../conversation/photo_viewer.dart';
+import '../../channel/channel_picture.dart';
+import '../../channel/channel_tile.dart';
+import '../../channel/channel_update_sender.dart';
+import '../../channel/pending_channel_actions.dart';
 import '../../conversation/room_key_cache.dart';
 import '../../conversation/room_message_router.dart';
 import '../../conversation/send_fanout.dart';
@@ -30,11 +32,15 @@ import '../../identity/account_local.dart';
 import '../../identity/current_identity.dart';
 import '../../identity/providers.dart';
 import '../../inbox/active_room_provider.dart';
+import '../../inbox/channel_deletion.dart';
+import '../../inbox/channel_order.dart';
 import '../../inbox/conversation_list_item.dart';
 import '../../inbox/global_search_page.dart';
 import '../../inbox/inbox_state.dart';
-import '../../inbox/read_state_provider.dart';
+import '../../inbox/room_deletion_events.dart';
+import '../../inbox/room_preview.dart';
 import '../../inbox/room.dart';
+import '../../inbox/select_room.dart';
 import '../../outbox/outbox_drain.dart';
 import '../../outbox/outbox_retry.dart';
 import '../../outbox/outbox_store.dart';
@@ -42,6 +48,7 @@ import '../../profile/avatar.dart';
 import '../../profile/profile_store.dart';
 import '../../push/push_bootstrap.dart';
 import '../../theme/app_palette.dart';
+import '../../theme/love_toast.dart';
 import '../../wire/frames.dart';
 import '../../wire/live_connection.dart';
 import '../../wire/message.dart';
@@ -53,6 +60,30 @@ import '../profile/profile_screen.dart';
 /// [ConversationPage]; back pops here. When there are no rooms, the body is the
 /// pairing affordance. Keeps the room message router + outbox drain alive while
 /// mounted (was InboxShell's job).
+/// Snackbar copy when a channel photo is picked without a connection.
+const channelPictureOfflineCopy =
+    "You're offline. Try again when you're connected.";
+
+/// Sends a rename to the server, expecting its echo so the "renamed" line is
+/// posted. A no-op when the name is unchanged (the server would still echo it
+/// and we would post a fake line) or when there is no connection (nothing to
+/// echo, so nothing to expect).
+@visibleForTesting
+void requestRename({
+  required PendingChannelActions pending,
+  required LiveConnection? conn,
+  required String roomId,
+  required String currentName,
+  required String newName,
+}) {
+  if (newName == currentName || conn == null) return;
+  pending.expectRename(roomId, newName);
+  conn.send(RenameRoomFrame(roomId: roomId, name: newName).toJson());
+}
+
+/// A conversation route pushed over the inbox, and the room it shows.
+typedef _OpenChat = ({String roomId, Route<void> route});
+
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key, required this.account});
 
@@ -63,12 +94,15 @@ class HomeScreen extends ConsumerStatefulWidget {
 }
 
 class _HomeScreenState extends ConsumerState<HomeScreen> {
-  /// Guards single-room auto-open so it fires at most once per mount.
+  /// Guards single-room auto-open so it fires at most once per mount, and
+  /// never once the inbox has shown more than one room: a channel deleted
+  /// down to just the partner chat must not push it.
   bool _autoOpened = false;
 
-  /// True while a ConversationPage route is on top of Home, so the auto-open
-  /// listener never double-pushes.
-  bool _chatOnStack = false;
+  /// Conversation routes pushed over the inbox, bottom to top. Non-empty
+  /// keeps auto-open from double-pushing, and a channel that goes away takes
+  /// its own route down even when another chat sits on top of it.
+  final List<_OpenChat> _openChats = [];
 
   String get _me => widget.account.username;
 
@@ -79,13 +113,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ref.watch(roomMessageRouterProvider);
       ref.watch(outboxDrainProvider);
     });
+    // Outside the above: a photo sent before the first connection still has to
+    // go out when there is one.
+    ref.watch(mediaUploaderProvider);
 
     final inbox = ref.watch(inboxStateProvider);
     if (inbox.rooms.isNotEmpty) {
       ref.watch(pushBootstrapProvider);
-      // Keep the call controller alive so it's listening for incoming call
-      // invites (and CallKit accepts from a VoIP wake) before any call arrives.
-      ref.watch(callControllerProvider);
     }
     ref.watch(badgeSyncProvider(_me));
 
@@ -101,7 +135,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     ref.listen<String?>(requestedRoomProvider, (_, roomId) {
       if (roomId == null) return;
       Room? target;
-      for (final r in inbox.rooms) {
+      // Read now, not the list this build captured: a room that just arrived
+      // can be requested before the next build.
+      for (final r in ref.read(inboxStateProvider).rooms) {
         if (r.roomId == roomId) {
           target = r;
           break;
@@ -115,12 +151,42 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       _openRoom(target);
     });
 
+    ref.listen<RoomDeletion?>(roomDeletionsProvider, (_, deletion) {
+      if (deletion != null) _onRoomDeleted(deletion);
+    });
+
+    // Any open chat whose room has left the inbox without a live deletion
+    // (missing from a reconnect's room list: deleted while this phone was
+    // away) closes too, rather than staying open and empty. A live deletion
+    // is announced before the room is hidden, so it's already closed here.
+    // An empty list is never taken as every room going away.
+    ref.listen<InboxState>(inboxStateProvider, (prev, next) {
+      if (next.rooms.isEmpty) return;
+      final listed = {for (final r in next.rooms) r.roomId};
+      for (final chat in [..._openChats]) {
+        if (listed.contains(chat.roomId)) continue;
+        final name = prev?.rooms
+            .where((r) => r.roomId == chat.roomId)
+            .firstOrNull
+            ?.name
+            .trim();
+        _closeChat(
+          chat,
+          toast: (name == null || name.isEmpty)
+              ? 'This chat was deleted'
+              : '$name was deleted',
+          icon: Icons.delete_outline,
+        );
+      }
+    });
+
     // Single-room auto-open: exactly one *partner* room → push straight into
     // it, so the couples-app "into the chat" feel survives without abandoning
     // the list. A lone solo room (a freshly created invite, no partner yet)
     // must NOT auto-open, or creating an invite dumps you into an empty chat.
+    if (inbox.rooms.length > 1) _autoOpened = true;
     if (!_autoOpened &&
-        !_chatOnStack &&
+        _openChats.isEmpty &&
         inbox.rooms.length == 1 &&
         inbox.rooms.single.shape(_me) == RoomShape.partner) {
       _autoOpened = true;
@@ -198,50 +264,36 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Widget _body(List<Room> rooms) {
-    if (rooms.isNotEmpty) return _roomList(rooms);
-    // Empty inbox: distinguish "still syncing" from "genuinely unpaired" so we
-    // don't flash the pairing screen on launch before the room list arrives.
+    // Until the first sync finishes — the room list has arrived AND each room's
+    // local history has loaded — show a blank canvas. That keeps an empty
+    // inbox from flashing the pairing screen before the list arrives, and a
+    // full one from drawing rows that then fill in and reorder as rooms load.
     final synced = ref.watch(inboxSyncedProvider);
     final connFailed = ref.watch(liveConnectionProvider).hasError;
-    if (synced || connFailed) return _emptyState();
-    // First sync in flight — a blank canvas (no flash).
-    return const SizedBox.expand();
-  }
-
-  /// True iff [roomId] has an incoming (partner) message past its read marker.
-  bool _roomUnread(String roomId, Map<String, DateTime> markers) {
-    final marker = markers[roomId];
-    for (final m in ref.watch(messageStoreProvider(roomId))) {
-      if (m.from == _me) continue;
-      if (marker == null || m.ts.isAfter(marker)) return true;
-    }
-    return false;
+    if (!synced && !connFailed) return const SizedBox.expand();
+    if (rooms.isNotEmpty) return _roomList(rooms);
+    return _emptyState();
   }
 
   Widget _emptyState() {
     return PairingScreen(selfUsername: _me);
   }
 
+  /// The partner chat pinned first (no header: being first is the pin), then
+  /// a CHANNELS section ordered by latest activity ([channelsByActivity]),
+  /// ending in a "New channel" row.
   Widget _roomList(List<Room> rooms) {
-    final markers = ref.watch(readStateProvider);
     final profiles = ref.watch(profileStoreProvider);
     String? nameFor(String username) =>
         profiles.forUsername(username)?.displayName;
-    List<Room> bucket(RoomShape shape) =>
-        rooms.where((r) => r.shape(_me) == shape).toList()
-          ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
-    final partners = bucket(RoomShape.partner);
-    final chats = bucket(RoomShape.chat);
-
-    Widget header(String label) => Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-      child: Text(
-        label,
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: context.palette.textMuted,
-          letterSpacing: 1.2,
-        ),
-      ),
+    final previews = {
+      for (final r in rooms)
+        r.roomId: ref.watch(roomPreviewProvider((me: _me, roomId: r.roomId))),
+    };
+    final partners = rooms.where((r) => r.shape(_me) == RoomShape.partner);
+    final channels = channelsByActivity(
+      rooms.where((r) => r.shape(_me) == RoomShape.chat),
+      (roomId) => previews[roomId]?.at,
     );
 
     // The partner avatar for a room: the first other member's profile image,
@@ -257,72 +309,202 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       return Avatar(
         seedText: seed,
         imageFile: profiles.avatarFileFor(partner),
-        radius: 18,
+        radius: 26,
       );
     }
 
-    Widget item(Room r) => ConversationListItem(
+    Widget item(Room r, {required Widget? leading}) => ConversationListItem(
       key: Key('home-room-${r.roomId}'),
       label: r.displayName(_me, nameFor: nameFor),
-      selected: false,
-      unread: _roomUnread(r.roomId, markers),
-      leading: avatarFor(r),
+      preview: previews[r.roomId] ?? const RoomPreview(),
+      leading: leading,
       onTap: () => _openRoom(r),
     );
 
     return ListView(
       children: [
-        if (partners.isNotEmpty) header('PARTNER'),
-        ...partners.map(item),
-        if (chats.isNotEmpty) ...[const SizedBox(height: 16), header('CHATS')],
-        ...chats.map(item),
+        for (final r in partners) item(r, leading: avatarFor(r)),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 20, 16, 6),
+          child: Text(
+            'CHANNELS',
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: context.palette.textMuted,
+              letterSpacing: 1.2,
+            ),
+          ),
+        ),
+        for (final r in channels)
+          item(
+            r,
+            leading: ChannelTile(room: r, selfUsername: _me),
+          ),
+        _NewChannelRow(
+          showHint: channels.isEmpty,
+          onTap: () => showCreateChannelSheet(context, ref),
+        ),
       ],
     );
   }
 
   Future<void> _openRoom(Room room, {String? focusMessageId}) async {
-    _chatOnStack = true;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => ConversationPage(
-          key: ValueKey(room.roomId),
-          room: room,
-          selfUsername: _me,
-          focusMessageId: focusMessageId,
-          onSend: (text, replyTo) => _sendEncrypted(ref, room, text, replyTo),
-          onRetry: (clientMsgId) => _retry(ref, clientMsgId),
-          onPickMedia: () => _pickMedia(context),
-          onSendMedia: (items, caption, replyTo) =>
-              _sendStaged(ref, room, context, items, caption, replyTo),
-          onReact: (targetId, emoji) =>
-              _sendReaction(ref, room, targetId, emoji),
-          onDelete: (targetId) => _sendDelete(ref, room, targetId),
-          onEdit: (targetId, newText) =>
-              _sendEdit(ref, room, targetId, newText),
-          onCancelSend: (clientMsgId) => _cancelSend(ref, room, clientMsgId),
-          onTyping: (typing) => _sendTyping(ref, room, typing),
-          onOpenAttachment: (descriptor) =>
-              _openAttachment(ref, room, context, descriptor),
-          onSendVoice: (rec, replyTo) =>
-              _sendVoice(ref, room, context, rec, replyTo),
-          // The partner DM is unnamed by definition; renaming it would give it a
-          // name and flip it into a chat room (RoomShape derives from the name),
-          // destroying the DM. Only named channels are renameable.
-          onRename: room.shape(_me) == RoomShape.partner
-              ? null
-              : (newName) {
-                  final conn = ref.read(liveConnectionProvider).asData?.value;
-                  conn?.send(
-                    RenameRoomFrame(
-                      roomId: room.roomId,
-                      name: newName,
-                    ).toJson(),
-                  );
-                },
+    final route = MaterialPageRoute<void>(
+      builder: (_) => ConversationPage(
+        key: ValueKey(room.roomId),
+        room: room,
+        selfUsername: _me,
+        focusMessageId: focusMessageId,
+        onSend: (text, replyTo) => _sendEncrypted(ref, room, text, replyTo),
+        onRetry: (clientMsgId) => _retry(ref, clientMsgId),
+        onPickMedia: () => _pickMedia(context),
+        onSendMedia: (items, caption, replyTo) =>
+            _sendStaged(ref, room, context, items, caption, replyTo),
+        onReact: (targetId, emoji, photo) =>
+            _sendReaction(ref, room, targetId, emoji, photo),
+        onDelete: (targetId) => _sendDelete(ref, room, targetId),
+        onEdit: (targetId, newText) => _sendEdit(ref, room, targetId, newText),
+        onCancelSend: (clientMsgId) => _cancelSend(ref, room, clientMsgId),
+        onDeleteForMe: (targetId) => _deleteForMe(ref, room, targetId),
+        onTyping: (typing) => _sendTyping(ref, room, typing),
+        onOpenMedia: (msg, photo) => Navigator.of(context).push(
+          PhotoViewer.route(
+            roomId: room.roomId,
+            msg: msg,
+            photo: photo,
+            selfUsername: _me,
+          ),
+        ),
+        onSendVoice: (rec, replyTo) =>
+            _sendVoice(ref, room, context, rec, replyTo),
+        // The partner DM is unnamed by definition; renaming it would give it a
+        // name and flip it into a chat room (RoomShape derives from the name),
+        // destroying the DM. Only named channels are renameable.
+        onRename: room.shape(_me) == RoomShape.partner
+            ? null
+            : (newName) {
+                // The route-time [room] can be stale; compare against the
+                // live one so an unchanged name is a true no-op.
+                final live = ref
+                    .read(inboxStateProvider)
+                    .rooms
+                    .where((r) => r.roomId == room.roomId)
+                    .firstOrNull;
+                requestRename(
+                  pending: ref.read(pendingChannelActionsProvider),
+                  conn: ref.read(liveConnectionProvider).asData?.value,
+                  roomId: room.roomId,
+                  currentName: (live ?? room).name,
+                  newName: newName,
+                );
+              },
+        onChannelPicture: room.shape(_me) == RoomShape.partner
+            ? null
+            : (choice) => _applyChannelPicture(room, choice),
+        // Only channels can be deleted; the server refuses the partner chat
+        // too, so this is the affordance, not the enforcement.
+        onDeleteChannel: room.shape(_me) == RoomShape.partner
+            ? null
+            : () async {
+                final outcome = await requestChannelDeletion(
+                  conn: ref.read(liveConnectionProvider).asData?.value,
+                  roomId: room.roomId,
+                );
+                // Deleted elsewhere and missed here: no RoomDeleted will
+                // come, so remove it the way one would have.
+                if (outcome == DeleteChannelOutcome.alreadyGone) {
+                  await ref
+                      .read(roomMessageRouterProvider)
+                      .applyDeletion(room.roomId, deletedBy: _me);
+                }
+                return outcome;
+              },
+      ),
+    );
+    final chat = (roomId: room.roomId, route: route);
+    _openChats.add(chat);
+    await Navigator.of(context).push(route);
+    _openChats.remove(chat);
+    // A chat underneath (a notification was tapped while it was open) is on
+    // screen again. It only claims this on mount, so without this its new
+    // messages would stay unread while being looked at.
+    final below = _openChats.lastOrNull;
+    if (!mounted || below == null) return;
+    ref.read(activeRoomProvider.notifier).state = below.roomId;
+    markRoomRead(ref, below.roomId);
+  }
+
+  /// A channel was deleted (by either of us). If its chat is open, close it
+  /// (see [_closeChat]); anywhere else, nothing is shown: the row just goes.
+  void _onRoomDeleted(RoomDeletion deletion) {
+    final open = _openChats.where((c) => c.roomId == deletion.roomId);
+    if (open.isEmpty) return;
+    // A blank name (an old build allowed one) would read "Kaitlyn deleted ".
+    final name = deletion.roomName.trim();
+    _closeChat(
+      open.last,
+      toast: deletion.deletedBy == _me
+          ? 'Channel deleted'
+          : name.isEmpty
+          ? 'This chat was deleted'
+          : '${_displayNameOf(deletion.deletedBy)} deleted $name',
+      icon: deletion.deletedBy == _me ? Icons.check : Icons.delete_outline,
+    );
+  }
+
+  /// Close [chat], whose room is gone. On top, it goes down with everything
+  /// it opened (info page, delete sheet) and [toast] says what happened.
+  /// Under another chat, it's taken out of the back stack silently, so back
+  /// lands on what's below it instead of an empty chat.
+  void _closeChat(
+    _OpenChat chat, {
+    required String toast,
+    required IconData icon,
+  }) {
+    final onTop = chat == _openChats.lastOrNull;
+    if (!_openChats.remove(chat) || !chat.route.isActive) return;
+    final nav = Navigator.of(context);
+    if (!onTop) {
+      nav.removeRoute(chat.route);
+      return;
+    }
+    nav.popUntil((route) => route == chat.route);
+    nav.pop();
+    showLoveToast(context, toast, icon: icon);
+  }
+
+  /// How the app names [username]: their display name, else the username
+  /// capitalized (as the room list and chat info do).
+  String _displayNameOf(String username) {
+    final name = ref
+        .read(profileStoreProvider)
+        .forUsername(username)
+        ?.displayName
+        ?.trim();
+    if (name != null && name.isNotEmpty) return name;
+    return username.isEmpty
+        ? username
+        : username[0].toUpperCase() + username.substring(1);
+  }
+
+  /// Sends a channel picture change. The sender reports failure as `false`
+  /// (it has already reported the fault); say so rather than fail silently.
+  Future<void> _applyChannelPicture(
+    Room room,
+    ChannelPictureChoice choice,
+  ) async {
+    final result = await ref
+        .read(channelUpdateSenderProvider)
+        .applyChoice(room: room, selfUsername: _me, choice: choice);
+    if (result == ChannelUpdateResult.sent || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          result == ChannelUpdateResult.offline
+              ? channelPictureOfflineCopy
+              : "Couldn't save the channel picture.",
         ),
       ),
     );
-    _chatOnStack = false;
   }
 
   // ---- send/retry/media wiring moved verbatim from inbox_shell.dart ----
@@ -380,11 +562,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         clientMsgId: clientMsgId,
       );
       final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
+      await store.enqueueFrame(frame);
     } catch (e, st) {
       // Nothing was durably enqueued, so there's no outbox row to retry from —
       // drop the optimistic bubble rather than leaving an un-retryable failure.
@@ -408,108 +586,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
   }
 
-  /// Encrypt + upload an attachment, then send it as a `kind:"file"` message
-  /// through the same outbox path as text. The optimistic bubble carries the
-  /// locally built descriptor (incl. inline thumb) so the preview shows
-  /// immediately; the authoritative row replaces it on the server echo.
-  Future<void> _sendAttachment(
-    WidgetRef ref,
-    Room room,
-    BuildContext context, {
-    required Uint8List bytes,
-    required String filename,
-    required String mime,
-    String? videoPath,
-    String? caption,
-    ReplyRef? replyTo,
-  }) async {
-    final clientMsgId = ref.read(outboxIdGenProvider)();
-    final conn = ref.read(liveConnectionProvider).asData?.value;
-    if (conn == null) return;
-    if (bytes.length > 256 * 1024 * 1024) {
-      // Mirrors the server's MAX_ATTACHMENT_BYTES (spec §4); 256 MiB keeps the
-      // ~2× in-memory decrypt peak clear of iOS jetsam.
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('That file is too large (max 256 MB).')),
-      );
-      return;
-    }
-    try {
-      final thumb = mime.startsWith('video/') && videoPath != null
-          ? await buildVideoThumbnail(videoPath)
-          : await buildImageThumbnail(bytes);
-      final enc = await encryptFileBytes(bytes);
-      final blobKey = await uploadCiphertext(
-        conn: conn,
-        roomId: room.roomId,
-        ciphertext: enc.ciphertext,
-      );
-
-      final descriptor = AttachmentDescriptor(
-        blobKey: blobKey,
-        contentKeyB64: base64.encode(enc.key),
-        nonceB64: base64.encode(enc.nonce),
-        mime: mime,
-        filename: filename,
-        size: bytes.length,
-        width: thumb.width,
-        height: thumb.height,
-        durationMs: null, // populated for video in a follow-up if needed
-        thumbB64: await encodeThumb(thumb.jpeg),
-      );
-
-      final me = await ref.read(currentIdentityProvider.future);
-      final frame = await buildSendFrame(
-        room: room,
-        me: me,
-        selfUsername: _me,
-        plaintext: FileContent(
-          descriptor,
-          caption: caption,
-          replyTo: replyTo,
-        ).encode(),
-        cache: ref.read(roomKeyCacheProvider),
-        clientMsgId: clientMsgId,
-      );
-      final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
-      ref
-          .read(messageStoreProvider(room.roomId).notifier)
-          .add(
-            Msg(
-              id: clientMsgId,
-              from: _me,
-              to: room.roomId,
-              body: caption ?? '',
-              ts: DateTime.now().toUtc(),
-              clientMsgId: clientMsgId,
-              sendStatus: SendStatus.sending,
-              attachment: descriptor,
-              replyTo: replyTo,
-            ),
-          );
-      // Outgoing blip once durably enqueued + the bubble is on screen (one per
-      // attachment, matching the staggered bubbles in a multi-pick send).
-      ref.read(messageFeedbackProvider).sent();
-      await ref.read(outboxDrainProvider).kick();
-    } catch (e, st) {
-      reportFault(e, st, context: 'attachment_send');
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Couldn't send attachment.")),
-      );
-    }
-  }
-
   /// Encrypt + upload a recorded voice memo, then fan it out as a
   /// `kind:"audio"` message through the same outbox path as files. Voice memos
   /// skip the staging tray — they send the moment the user releases the mic.
-  /// Mirrors [_sendAttachment] but with no thumbnail and the waveform/duration
-  /// populated from the recording.
+  /// Unlike photos they have no thumbnail; the waveform and duration come from
+  /// the recording.
   Future<void> _sendVoice(
     WidgetRef ref,
     Room room,
@@ -551,11 +632,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         clientMsgId: clientMsgId,
       );
       final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
+      await store.enqueueFrame(frame);
       ref
           .read(messageStoreProvider(room.roomId).notifier)
           .add(
@@ -657,10 +734,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     return out;
   }
 
-  /// Flush the composer's staged media. Items send in tray order; the caption
-  /// (composer text) rides on the last item so a multi-pick reads as one
-  /// captioned run, mirroring iMessage/Telegram.
-  Future<void> _sendStaged(
+  /// Send the composer's staged media as one message (see [MediaUploader]).
+  Future<bool> _sendStaged(
     WidgetRef ref,
     Room room,
     BuildContext context,
@@ -668,24 +743,35 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     String caption, [
     ReplyRef? replyTo,
   ]) async {
-    for (var i = 0; i < items.length; i++) {
-      final item = items[i];
-      final isLast = i == items.length - 1;
-      if (!context.mounted) return;
-      await _sendAttachment(
-        ref,
-        room,
-        context,
-        bytes: item.bytes,
-        filename: item.filename,
-        mime: item.mime,
-        videoPath: item.videoPath,
-        caption: isLast && caption.isNotEmpty ? caption : null,
-        // The reply quote attaches to the first item only, so a multi-pick run
-        // shows the quote once at the top.
-        replyTo: i == 0 ? replyTo : null,
-      );
+    String? problem;
+    var sent = false;
+    try {
+      final result = await ref
+          .read(mediaUploaderProvider)
+          .send(
+            roomId: room.roomId,
+            items: items,
+            caption: caption,
+            replyTo: replyTo,
+          );
+      sent = result.sent > 0;
+      if (result.tooLarge > 0) {
+        problem = 'That file is too large (max 256 MB).';
+      } else if (result.unreadable > 0) {
+        problem = result.unreadable == 1
+            ? "Couldn't open one of those files."
+            : "Couldn't open ${result.unreadable} of those files.";
+      }
+    } catch (e, st) {
+      reportFault(e, st, context: 'media_send');
+      problem = "Couldn't send those photos.";
     }
+    if (problem != null && context.mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(problem)));
+    }
+    return sent;
   }
 
   String _mimeFor(String name, String? hint) {
@@ -694,43 +780,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (lower.endsWith('.mp4') || lower.endsWith('.mov')) return 'video/mp4';
     if (lower.endsWith('.png')) return 'image/png';
     return 'image/jpeg';
-  }
-
-  Future<void> _openAttachment(
-    WidgetRef ref,
-    Room room,
-    BuildContext context,
-    AttachmentDescriptor descriptor,
-  ) async {
-    final conn = ref.read(liveConnectionProvider).asData?.value;
-    if (conn == null) return;
-    // A modal barrier does double duty: it blocks repeated taps (which would
-    // each re-download the blob and push another viewer — the bug seen on a
-    // slow video) and shows a spinner so the wait doesn't feel frozen. The
-    // first open downloads + decrypts; later opens are instant (on-disk cache).
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
-    );
-    try {
-      final file = await fetchAndDecrypt(conn: conn, descriptor: descriptor);
-      if (!context.mounted) return;
-      Navigator.of(context).pop(); // dismiss the loader
-      await Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => AttachmentViewer(file: file, descriptor: descriptor),
-        ),
-      );
-    } catch (e) {
-      if (context.mounted) Navigator.of(context).pop();
-      debugPrint('open attachment failed: $e');
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not open attachment: $e')),
-        );
-      }
-    }
   }
 
   /// Send (or toggle off) a reaction to [targetId]. Applies optimistically to
@@ -742,10 +791,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     Room room,
     String targetId,
     String emoji,
+    int photo,
   ) async {
     ref
         .read(messageStoreProvider(room.roomId).notifier)
-        .applyReaction(targetId, _me, emoji);
+        .applyReaction(targetId, _me, emoji, photo: photo);
     final clientMsgId = ref.read(outboxIdGenProvider)();
     try {
       final me = await ref.read(currentIdentityProvider.future);
@@ -753,16 +803,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         room: room,
         me: me,
         selfUsername: _me,
-        plaintext: ReactionContent(targetId: targetId, emoji: emoji).encode(),
+        plaintext: ReactionContent(
+          targetId: targetId,
+          emoji: emoji,
+          photo: photo,
+        ).encode(),
         cache: ref.read(roomKeyCacheProvider),
         clientMsgId: clientMsgId,
       );
       final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
+      await store.enqueueFrame(frame);
       await ref.read(outboxDrainProvider).kick();
     } catch (e) {
       debugPrint('reaction send failed: $e');
@@ -789,11 +839,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         clientMsgId: clientMsgId,
       );
       final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
+      await store.enqueueFrame(frame);
       await ref.read(outboxDrainProvider).kick();
     } catch (e) {
       debugPrint('delete send failed: $e');
@@ -860,11 +906,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         clientMsgId: clientMsgId,
       );
       final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
+      await store.enqueueFrame(frame);
       await ref.read(outboxDrainProvider).kick();
     } catch (e) {
       debugPrint('edit send failed: $e');
@@ -876,12 +918,33 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// outbox row — the server never durably stored it, so nothing replays it.
   /// (Any already-uploaded blob is left orphaned in the store; harmless.)
   Future<void> _cancelSend(WidgetRef ref, Room room, String clientMsgId) async {
+    final media = [
+      for (final m in ref.read(messageStoreProvider(room.roomId)))
+        if (m.id == clientMsgId) ...m.media,
+    ];
     ref.read(messageStoreProvider(room.roomId).notifier).remove(clientMsgId);
     try {
+      // First, so an upload finishing right now can't queue it afterwards.
+      await ref.read(mediaUploaderProvider).cancel(clientMsgId, media: media);
       final store = await ref.read(outboxStoreProvider.future);
       await store.remove(clientMsgId);
     } catch (e) {
       debugPrint('cancel send: outbox remove failed: $e');
+    }
+  }
+
+  /// Delete a message from this phone only. Nothing is sent, so the partner
+  /// keeps their copy (and no author check applies: this can't touch their
+  /// phone). Drop it from the store now, then record it in [MessageDb] so it
+  /// stays gone across launches, since hydrate leaves recorded ids out.
+  Future<void> _deleteForMe(WidgetRef ref, Room room, String targetId) async {
+    ref.read(messageStoreProvider(room.roomId).notifier).deleteForMe(targetId);
+    try {
+      final db = await ref.read(messageDbProvider.future);
+      await db.deleteForMe(targetId);
+    } catch (e, st) {
+      // The bubble is gone for this session but would return on next launch.
+      reportFault(e, st, context: 'delete_for_me');
     }
   }
 
@@ -893,12 +956,99 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _retry(WidgetRef ref, String clientMsgId) async {
+    if (await ref.read(mediaUploaderProvider).retry(clientMsgId)) return;
     final store = await ref.read(outboxStoreProvider.future);
     await retryOutboxSend(
       store: store,
       drain: ref.read(outboxDrainProvider),
       messages: (roomId) => ref.read(messageStoreProvider(roomId).notifier),
       clientMsgId: clientMsgId,
+    );
+  }
+}
+
+/// The "+" square leading the "New channel" row, the same size as a channel's
+/// picture tile so every row's text lines up.
+class _NewChannelTile extends StatelessWidget {
+  const _NewChannelTile();
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Container(
+      key: const Key('new-channel-tile'),
+      width: 52,
+      height: 52,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: p.bgSurfaceAlt,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Text(
+        '+',
+        style: TextStyle(
+          fontSize: 26,
+          fontWeight: FontWeight.w400,
+          color: p.accentUser,
+        ),
+      ),
+    );
+  }
+}
+
+/// The last row of the CHANNELS section, opening the create sheet (the same
+/// as the app bar's +), the way Slack ends a section with "Add channel". With
+/// no channels yet it carries a one-line hint about what a channel is.
+class _NewChannelRow extends StatelessWidget {
+  const _NewChannelRow({required this.showHint, required this.onTap});
+
+  final bool showHint;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        key: const Key('home-new-channel-row'),
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: showHint ? 72 : 64),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+            child: Row(
+              children: [
+                const _NewChannelTile(),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'New channel',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w500,
+                          color: p.accentUser,
+                        ),
+                      ),
+                      if (showHint) ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          'A topic room just for the two of you.',
+                          style: TextStyle(fontSize: 14, color: p.textMuted),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

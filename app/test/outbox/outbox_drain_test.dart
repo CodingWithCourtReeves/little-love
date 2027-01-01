@@ -1,22 +1,28 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:littlelove/conversation/message_store.dart';
 import 'package:littlelove/outbox/outbox_drain.dart';
 import 'package:littlelove/outbox/outbox_store.dart';
+import 'package:littlelove/wire/frames.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class _FakeSender {
   final List<Map<String, Object?>> sent = [];
   bool throwOnNext = false;
-  void send(String roomId, Map<String, String> bodies, String clientMsgId) {
+  void send(SendFrame frame) {
     if (throwOnNext) {
       throwOnNext = false;
       throw StateError('socket closed');
     }
-    sent.add({
-      'room_id': roomId,
-      'bodies': bodies,
-      'client_msg_id': clientMsgId,
-    });
+    sent.add(frame.toJson());
   }
+}
+
+/// No bubbles: these tests are about what goes out.
+MessageStore _messages(String roomId) {
+  final container = ProviderContainer();
+  addTearDown(container.dispose);
+  return container.read(messageStoreProvider(roomId).notifier);
 }
 
 void main() {
@@ -52,7 +58,7 @@ void main() {
       bodies: {'k': 'ct-b'},
       createdAt: DateTime.utc(2026, 6, 13, 10, 0, 1),
     );
-    final drain = OutboxDrain(store: s, send: sender.send);
+    final drain = OutboxDrain(store: s, send: sender.send, messages: _messages);
     await drain.runOnce();
     expect(sender.sent.map((m) => m['client_msg_id']).toList(), ['a', 'b']);
     // Rows are NOT removed by drain — that happens on echo.
@@ -69,7 +75,7 @@ void main() {
       bodies: {'k': 'ct'},
       createdAt: DateTime.utc(2026, 6, 13),
     );
-    final drain = OutboxDrain(store: s, send: sender.send);
+    final drain = OutboxDrain(store: s, send: sender.send, messages: _messages);
     await drain.runOnce();
     expect(sender.sent, isEmpty);
     final row = (await s.pending()).single;
@@ -86,7 +92,7 @@ void main() {
       bodies: {'k': 'ct'},
       createdAt: DateTime.utc(2026, 6, 13),
     );
-    final drain = OutboxDrain(store: s, send: sender.send);
+    final drain = OutboxDrain(store: s, send: sender.send, messages: _messages);
     await drain.runOnce();
     expect(sender.sent.length, 1);
 
@@ -109,10 +115,31 @@ void main() {
       bodies: {'k': 'ct'},
       createdAt: DateTime.utc(2026, 6, 13),
     );
-    final drain = OutboxDrain(store: s, send: sender.send);
+    final drain = OutboxDrain(store: s, send: sender.send, messages: _messages);
     final f1 = drain.kick();
     final f2 = drain.kick();
     await Future.wait([f1, f2]);
     expect(sender.sent.length, 1);
+  });
+
+  test('a queued send goes out with what it was labelled as', () async {
+    final s = await freshStore();
+    final sender = _FakeSender();
+    await s.enqueueFrame(
+      const SendFrame(
+        roomId: 'r1',
+        bodies: {'k': 'ct'},
+        clientMsgId: 'a',
+        notify: SendNotify.silent,
+        unsends: '01JTARGET',
+      ),
+    );
+    await OutboxDrain(
+      store: s,
+      send: sender.send,
+      messages: _messages,
+    ).runOnce();
+    expect(sender.sent.single['notify'], 'silent');
+    expect(sender.sent.single['unsends'], '01JTARGET');
   });
 }

@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import '../attachment/attachment_descriptor.dart';
+import '../channel/channel_picture.dart';
+import '../wire/frames.dart';
 import 'link_preview.dart';
 import 'reply_ref.dart';
 
@@ -11,12 +13,44 @@ ReplyRef? _replyOf(Map<String, Object?> j) {
   return r is Map ? ReplyRef.fromJson(Map<String, Object?>.from(r)) : null;
 }
 
+/// Parse a `channel_update` picture. Anything malformed or unrecognised is an
+/// [UnknownPicture] rather than a throw, so a newer build can't break decode.
+ChannelPicture _pictureOf(Object? pic) {
+  if (pic is! Map) return const UnknownPicture({});
+  final map = Map<String, Object?>.from(pic);
+  try {
+    return ChannelPicture.fromJson(map);
+  } on FormatException {
+    return UnknownPicture(map);
+  } on TypeError {
+    return UnknownPicture(map);
+  }
+}
+
 /// The decrypted plaintext layer of a message (spec §3). Versioned so future
 /// kinds can be added. Text and file are the only kinds in this iteration.
 sealed class MessageContent {
   const MessageContent();
 
   String encode();
+
+  /// Whether the partner's phone counts this as an unread message, only tells
+  /// them about it, or stays quiet. Call log rows and channel changes are
+  /// timeline events, not conversation turns.
+  SendNotify get notify => switch (this) {
+    TextContent() ||
+    FileContent() ||
+    PhotosContent() ||
+    AudioContent() => SendNotify.message,
+    ReactionContent(:final emoji) =>
+      emoji.isEmpty ? SendNotify.silent : SendNotify.reaction,
+    DeleteContent() ||
+    EditContent() ||
+    CallContent() ||
+    ChannelUpdateContent() => SendNotify.silent,
+    // Never sent by this build; only ever received.
+    UnsupportedContent() => SendNotify.message,
+  };
 
   /// Decode a decrypted plaintext string. Any string that is not a valid v1
   /// envelope is treated as legacy/plain text (back-compat with pre-envelope
@@ -33,6 +67,8 @@ sealed class MessageContent {
               caption: (cap == null || cap.isEmpty) ? null : cap,
               replyTo: _replyOf(j),
             );
+          case 'photos':
+            return PhotosContent._decode(j) ?? UnsupportedContent(raw);
           case 'audio':
             final cap = j['caption'] as String?;
             return AudioContent(
@@ -44,6 +80,7 @@ sealed class MessageContent {
             return ReactionContent(
               targetId: (j['target'] as String?) ?? '',
               emoji: (j['emoji'] as String?) ?? '',
+              photo: photoIndexOf(j['photo']),
             );
           case 'delete':
             return DeleteContent(targetId: (j['target'] as String?) ?? '');
@@ -68,6 +105,12 @@ sealed class MessageContent {
                   )?.toUtc() ??
                   DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
             );
+          case 'channel_update':
+            final pic = j['picture'];
+            return ChannelUpdateContent(
+              picture: pic == null ? null : _pictureOf(pic),
+              name: j['name'] as String?,
+            );
           case 'text':
             final p = j['preview'];
             return TextContent(
@@ -78,6 +121,8 @@ sealed class MessageContent {
               replyTo: _replyOf(j),
             );
         }
+        // A v1 envelope of a kind this build doesn't know (from a newer app).
+        return UnsupportedContent(raw);
       }
     } catch (_) {
       // fall through to plain-text
@@ -114,9 +159,16 @@ class TextContent extends MessageContent {
 /// bubble, so reactions never appear in the timeline or bump unread state. An
 /// empty [emoji] removes this sender's reaction (toggle off).
 class ReactionContent extends MessageContent {
-  const ReactionContent({required this.targetId, required this.emoji});
+  const ReactionContent({
+    required this.targetId,
+    required this.emoji,
+    this.photo = 0,
+  });
   final String targetId;
   final String emoji;
+
+  /// Which photo of a group this is on; 0 for any other message.
+  final int photo;
 
   @override
   String encode() => jsonEncode({
@@ -124,6 +176,7 @@ class ReactionContent extends MessageContent {
     'kind': 'reaction',
     'target': targetId,
     'emoji': emoji,
+    if (photo > 0) 'photo': photo,
   });
 }
 
@@ -215,8 +268,9 @@ class FileContent extends MessageContent {
   const FileContent(this.descriptor, {this.caption, this.replyTo});
   final AttachmentDescriptor descriptor;
 
-  /// Optional text sent alongside the file, rendered as a caption under the
-  /// media tile (one bubble). Null/empty when the attachment has no caption.
+  /// Optional text sent alongside the file, drawn in a bubble of its own under
+  /// the picture. One message with the file, so it is one unread. Null/empty
+  /// when the attachment has no caption.
   final String? caption;
 
   /// Set when this attachment is a reply quoting an earlier message.
@@ -229,6 +283,48 @@ class FileContent extends MessageContent {
     if (caption != null && caption!.isNotEmpty) 'caption': caption,
     if (replyTo != null) 'replyTo': replyTo!.toJson(),
     ...descriptor.toJson(),
+  });
+}
+
+/// Photos and videos sent together: one message, so one unread and one
+/// notification. One on its own is a [FileContent].
+class PhotosContent extends MessageContent {
+  const PhotosContent(this.items, {this.caption, this.replyTo});
+
+  static const maxItems = maxPhotosPerMessage;
+
+  /// In the order they were picked. Never empty.
+  final List<AttachmentDescriptor> items;
+  final String? caption;
+  final ReplyRef? replyTo;
+
+  /// Null when [j] has no usable items, so the caller can keep the raw message
+  /// hidden instead of showing its JSON (keys included) as text.
+  static PhotosContent? _decode(Map<String, Object?> j) {
+    try {
+      final items = [
+        for (final i in j['items'] as List)
+          AttachmentDescriptor.fromJson(Map<String, Object?>.from(i as Map)),
+      ];
+      if (items.isEmpty) return null;
+      final cap = j['caption'] as String?;
+      return PhotosContent(
+        items,
+        caption: (cap == null || cap.isEmpty) ? null : cap,
+        replyTo: _replyOf(j),
+      );
+    } on TypeError {
+      return null;
+    }
+  }
+
+  @override
+  String encode() => jsonEncode({
+    'v': 1,
+    'kind': 'photos',
+    'items': [for (final d in items) d.toJson()],
+    if (caption != null && caption!.isNotEmpty) 'caption': caption,
+    if (replyTo != null) 'replyTo': replyTo!.toJson(),
   });
 }
 
@@ -252,4 +348,30 @@ class AudioContent extends MessageContent {
     if (replyTo != null) 'replyTo': replyTo!.toJson(),
     ...descriptor.toJson(),
   });
+}
+
+/// A change to the channel's picture or name. Delivered as an ordinary E2EE
+/// message; exactly one of [picture] / [name] is set.
+class ChannelUpdateContent extends MessageContent {
+  const ChannelUpdateContent({this.picture, this.name});
+  final ChannelPicture? picture;
+  final String? name;
+
+  @override
+  String encode() => jsonEncode({
+    'v': 1,
+    'kind': 'channel_update',
+    if (picture != null) 'picture': picture!.toJson(),
+    if (name != null) 'name': name,
+  });
+}
+
+/// A v1 envelope whose kind this build doesn't recognise. Keeps the raw
+/// plaintext so it can be persisted and re-decoded by a newer build.
+class UnsupportedContent extends MessageContent {
+  const UnsupportedContent(this.raw);
+  final String raw;
+
+  @override
+  String encode() => raw;
 }

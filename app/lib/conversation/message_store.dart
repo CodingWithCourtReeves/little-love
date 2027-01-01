@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../attachment/attachment_descriptor.dart';
 import '../wire/message.dart';
 import 'link_preview.dart';
 
@@ -34,6 +35,26 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   /// bubble (see [reconcile]).
   final Set<String> _cancelled = {};
 
+  /// Server ids I deleted for myself only (see [deleteForMe]). Unlike
+  /// [_deleted] there's no author check: no frame is sent, so nobody else can
+  /// name an id here, and hiding the partner's message is the normal case.
+  /// [MessageDb] persists the ids and the router re-seeds this set on hydrate
+  /// ([seedDeletedForMe]), so a replay of one (say the app died before its
+  /// row's high-water-mark landed) stays out after a relaunch too.
+  final Set<String> _deletedForMe = {};
+
+  /// The highest id deleted for me in *this* room this session, for the read
+  /// watermark ([deletedForMeUpTo]). Seeded ids aren't counted: they span
+  /// every room, and one from another room could mark unseen messages here
+  /// read.
+  String? _deletedForMeUpTo;
+
+  /// Raises the read watermark (`ReadReportNotifier`) over a message I deleted for me before
+  /// the server heard it was read (say while offline). Without it the newest
+  /// such message drops out of the watermark and stays unread on the server,
+  /// so the badge and the partner's read heart never catch up.
+  String? get deletedForMeUpTo => _deletedForMeUpTo;
+
   /// Server ids the partner has read (→ double heart). A `ReadFrame` can arrive
   /// before the row it refers to is in the buffer — notably for a link-preview
   /// message, whose send is delayed by the sender's OG fetch, so the partner's
@@ -62,9 +83,11 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
 
   /// Append a message. Idempotent on `Msg.id` — re-applying replays from the
   /// server won't double-up the buffer. A validly-tombstoned id is dropped on
-  /// the spot (a spoofed delete that raced ahead does not suppress it).
+  /// the spot (a spoofed delete that raced ahead does not suppress it), as is
+  /// one I deleted for myself.
   void add(Msg msg) {
     if (_validlyTombstoned(msg.id, msg.from)) return;
+    if (_deletedForMe.contains(msg.id)) return;
     if (state.any((m) => m.id == msg.id)) return;
     // A read receipt and/or an edit for this id may have arrived before the row
     // did; apply them now rather than leaving the bubble stale.
@@ -99,23 +122,51 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
     clientMsgId: base.clientMsgId,
     sendStatus: base.sendStatus,
     attachment: base.attachment,
+    album: base.album,
     linkPreview: preview,
     reactions: base.reactions,
     callOutcome: base.callOutcome,
     edited: true,
     replyTo: base.replyTo,
+    channelUpdate: base.channelUpdate,
+    unsupportedBody: base.unsupportedBody,
   );
 
   /// Replace the buffer wholesale (e.g. on initial replay). Validly-tombstoned
-  /// ids are filtered out so a wholesale reset can't resurrect a deleted
-  /// message.
+  /// and deleted-for-me ids are filtered out so a wholesale reset can't
+  /// resurrect a deleted message. My own sends that aren't confirmed yet stay,
+  /// after [messages]: they are restored from the outbox at launch, which can
+  /// finish before the history loads.
   void setAll(List<Msg> messages) {
-    state = List.unmodifiable(
-      _deleted.isEmpty
-          ? messages
-          : messages.where((m) => !_validlyTombstoned(m.id, m.from)),
-    );
+    final given = {for (final m in messages) m.id};
+    final pending = [
+      for (final m in state)
+        if (m.clientMsgId == m.id && !given.contains(m.id)) m,
+    ];
+    state = List.unmodifiable([
+      ...messages.where(
+        (m) =>
+            !_validlyTombstoned(m.id, m.from) && !_deletedForMe.contains(m.id),
+      ),
+      ...pending,
+    ]);
   }
+
+  /// Delete [id] from this device only: drop it from the buffer and remember it
+  /// so a replay can't bring it back. Nothing is sent, so the partner keeps
+  /// their copy. Works on either partner's message. Idempotent on `Msg.id`.
+  void deleteForMe(String id) {
+    _deletedForMe.add(id);
+    final upTo = _deletedForMeUpTo;
+    if (upTo == null || id.compareTo(upTo) > 0) _deletedForMeUpTo = id;
+    final idx = state.indexWhere((m) => m.id == id);
+    if (idx < 0) return;
+    state = [...state]..removeAt(idx);
+  }
+
+  /// Remember [ids] as deleted for me without touching the buffer: the
+  /// persisted ids from [MessageDb], loaded on hydrate before any replay.
+  void seedDeletedForMe(Iterable<String> ids) => _deletedForMe.addAll(ids);
 
   /// Apply an unsend onto [targetId], requested by [requestedBy]. Only the
   /// author of a message may unsend it: if the target is present and was
@@ -148,6 +199,9 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
     // A message its author already unsent can't be edited (and a deferred edit
     // must never resurrect it): drop the edit if a valid tombstone exists.
     if (_validlyTombstoned(targetId, requestedBy)) return;
+    // Deleted for me: nothing to show it on, and it must not wait in [_edited]
+    // (mirrors MessageDb.applyEdit).
+    if (_deletedForMe.contains(targetId)) return;
     final idx = state.indexWhere((m) => m.id == targetId);
     if (idx < 0) {
       _edited[targetId] = _PendingEdit(requestedBy, text, preview);
@@ -161,20 +215,31 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
 
   /// Swap an optimistic local echo (keyed by `clientMsgId`) for the
   /// authoritative server row, preserving its position in the buffer. Used
-  /// when the server echoes back the sender's own self-copy. Idempotent:
-  /// if `server.id` is already present, do nothing (a duplicate echo); if no
-  /// echo with `clientMsgId` exists (e.g. it was never rendered), fall back to
-  /// a plain idempotent append.
+  /// when the server echoes back the sender's own self-copy. Idempotent: if
+  /// `server.id` is already present, only the local echo goes (subscribing
+  /// again while a send is in flight can replay the message before its echo is
+  /// applied); if no echo with `clientMsgId` exists (e.g. it was never
+  /// rendered), fall back to a plain idempotent append.
   void reconcile(String clientMsgId, Msg server) {
-    if (_validlyTombstoned(server.id, server.from)) {
-      // The authoritative id was already unsent; drop the optimistic echo
-      // instead of swapping in a row we'd only have to remove.
+    if (_validlyTombstoned(server.id, server.from) ||
+        _deletedForMe.contains(server.id)) {
+      // The authoritative id was already unsent or deleted for me; drop the
+      // optimistic echo instead of swapping in a row we'd only have to remove.
       final idx = state.indexWhere((m) => m.id == clientMsgId);
       if (idx >= 0) state = [...state]..removeAt(idx);
       return;
     }
-    if (state.any((m) => m.id == server.id)) return;
     final idx = state.indexWhere((m) => m.id == clientMsgId);
+    final present = state.indexWhere((m) => m.id == server.id);
+    if (present >= 0) {
+      if (idx < 0) return;
+      state = List.unmodifiable(
+        [...state]
+          ..[present] = state[present].copyWith(clientMsgId: clientMsgId)
+          ..removeAt(idx),
+      );
+      return;
+    }
     if (idx == -1) {
       // No optimistic row to swap. If the user cancelled this send while it was
       // in flight, a late echo must not re-add it — drop the orphan echo.
@@ -208,23 +273,43 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
     state = next;
   }
 
+  /// Point the row [id] at [items], as its photos finish uploading. No-op if
+  /// not found.
+  void updateMedia(String id, List<AttachmentDescriptor> items) {
+    final idx = state.indexWhere((m) => m.id == id);
+    if (idx < 0) return;
+    state = [...state]
+      ..[idx] = state[idx].copyWith(
+        attachment: items.first,
+        album: items.length > 1 ? items : const [],
+      );
+  }
+
   /// Apply a reaction onto the target message: set [username] → [emoji], or
   /// remove that user's reaction when [emoji] is empty (toggle off). No-op if
   /// the target isn't in the buffer (e.g. a reaction whose target hasn't
   /// replayed yet — targets always precede their reactions, so this is rare).
   /// Idempotent: re-applying the same value is a cheap rewrite, so the optimi-
   /// stic local apply and the server echo converge.
-  void applyReaction(String targetId, String username, String emoji) {
+  ///
+  /// [photo] is the photo of a group it is on ([Msg.reactionKey]).
+  void applyReaction(
+    String targetId,
+    String username,
+    String emoji, {
+    int photo = 0,
+  }) {
+    final key = Msg.reactionKey(username, photo);
     final idx = state.indexWhere((m) => m.id == targetId);
     if (idx < 0) return;
     final current = state[idx].reactions;
-    if (emoji.isEmpty && !current.containsKey(username)) return;
-    if (current[username] == emoji && emoji.isNotEmpty) return;
+    if (emoji.isEmpty && !current.containsKey(key)) return;
+    if (current[key] == emoji && emoji.isNotEmpty) return;
     final next = Map<String, String>.from(current);
     if (emoji.isEmpty) {
-      next.remove(username);
+      next.remove(key);
     } else {
-      next[username] = emoji;
+      next[key] = emoji;
     }
     final list = [...state];
     list[idx] = state[idx].copyWith(reactions: next);

@@ -120,8 +120,13 @@ Both partners hold the room key, so either one can craft any encrypted body.
 - Every exhaustive `switch` handles it: inbound router, outbox rehydrate,
   `MessageDb`, FTS indexing, chat-info tabs, reply-quote preview, banner,
   chime and unread counting.
-- Non-timeline kinds (reaction, delete, edit, call-log) don't bump unread,
-  banner or chime.
+- Control kinds (reaction, delete, edit) and timeline events (call logs,
+  channel lines) don't bump unread, banner or chime.
+- `MessageContent.notify` says what the partner's phone makes of it: counts as
+  unread, only notifies, or stays quiet. The server can't read the message, so
+  a wrong label is a wrong badge.
+- A message the app drops or hides is still covered by the read watermark
+  (`ReadReportNotifier.received`), since the server may be counting it.
 - The change is mirrored in `server/src/wire.rs` **and**
   `app/lib/wire/frames.dart`, with round-trip tests on both sides. Serde
   ignores unknown fields, so a one-sided rename silently no-ops.
@@ -130,11 +135,33 @@ Both partners hold the room key, so either one can craft any encrypted body.
 
 ### 4. Read state and replay
 
-- Every read path (live, replay on reconnect, resume, cold launch) updates
-  both the server (`MarkRead`) and the local marker, and the badge.
+- There is one unread count, the server's (`Unread` frames). Nothing else may
+  set the badge, and only while someone is looking, connected, and every room's
+  count has come in since (`knownTotalUnreadProvider`).
+- Every read path (live, replay on reconnect, resume, cold launch) goes through
+  `markRoomRead`. It reports the read until the server confirms it, and does
+  nothing while the app is in the background or locked.
+- On the server, counting and delivering (an `Unread` frame or a push) happen
+  under the account's lock, or an older count can land last.
 - Anything delivered "live only" has a replay/backfill path for a peer that
   was offline.
 - Debounced timers re-check their preconditions when they fire.
+- A trigger or query on `messages_fts` only removes a row the index holds
+  (`deleted = 0`). Removing one it doesn't hold fails the statement with
+  "database disk image is malformed", or leaves stray entries, and that reads
+  like disk corruption. Refill it with `delete-all` plus live rows, never
+  FTS5's `rebuild`, which puts unsent bodies back.
+- Anything that must hear frames holds one subscription and moves it to each
+  new socket, as `CallController` and `RoomMessageRouter` do. A provider that
+  `ref.watch`es the connection is disposed and only rebuilt on the next frame,
+  which can be seconds away behind the Face ID prompt, and the socket's stream
+  doesn't buffer once anyone is listening. That lost the room list, which the
+  server sends once per connection, and left the home screen blank.
+- A local file that other state depends on is written to a temp file and
+  renamed, never rewritten in place, and nothing saves over it before it has
+  loaded. An in-place rewrite of `read_state.json` wiped every room's unread
+  marker. Local read markers only move forward, and the server restores them
+  on subscribe (`ReadMarker`).
 
 ### 5. Honest UI
 
@@ -196,6 +223,15 @@ For every new or changed `RoomClientFrame` arm or REST route:
   moment it fires? PushKit tokens and the first `Rooms` frame were both lost
   this way. Prefer pull or buffered APIs; long-lived listeners must be
   eagerly instantiated.
+- Anything a VoIP wake needs (connection, rooms, call controller) must run
+  with no frames: iOS draws none in the background, so widget builds never
+  run and a mounted scope's invalidated providers don't rebuild until read.
+  Start it from `main` (`keepCallStackRunning`), never from a screen's
+  `build`. Incoming calls on a locked phone were unanswerable this way.
+- WebRTC: remote ICE candidates that arrive before the remote description
+  (or before the callee answers) are held, not dropped; offers and answers
+  carry their gathered candidates. Dropping them broke every call that
+  wasn't on one Wi-Fi.
 - Guard flags reset in `finally`; side effects emitted before a teardown that
   can re-enter.
 - Every outbox enqueue followed by `drain.kick()`.

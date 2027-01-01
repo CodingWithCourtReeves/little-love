@@ -1,10 +1,7 @@
-import 'dart:convert';
 import 'dart:io';
 
 import '../attachment/attachment_descriptor.dart';
-import '../attachment/attachment_upload.dart';
-import '../attachment/file_crypto.dart';
-import '../attachment/thumbnail.dart';
+import '../attachment/square_image.dart';
 import '../conversation/room_key_cache.dart';
 import '../identity/keypair.dart';
 import '../inbox/room.dart';
@@ -24,10 +21,12 @@ String? _peerX25519(Room room, String selfUsername) {
 /// The canonical room used to seal/relay profiles. The envelope key is salted by
 /// room id, so the publisher and receiver MUST pick the same room. This app is
 /// couples-only — every room is the same two people — so ANY room shared with
-/// the partner works; we pick the lowest `roomId` (server-assigned, identical on
-/// both devices) so both sides deterministically agree. Crucially this does NOT
-/// require an unnamed DM: a couple whose only rooms are named channels still
-/// syncs profiles. Returns null only when no room is shared with a partner yet.
+/// the partner works. We pick the partner chat (the unnamed room) when there is
+/// one, else the lowest `roomId` (server-assigned, identical on both devices),
+/// so both sides deterministically agree. This does NOT require an unnamed DM:
+/// a couple whose only rooms are named channels (an old build let the DM be
+/// renamed) still syncs profiles. Returns null only when no room is shared with
+/// a partner yet.
 Room? coupleRoomFor(Iterable<Room> rooms, String selfUsername) {
   final shared =
       rooms
@@ -37,6 +36,13 @@ Room? coupleRoomFor(Iterable<Room> rooms, String selfUsername) {
           )
           .toList()
         ..sort((a, b) => a.roomId.compareTo(b.roomId));
+  // Prefer the partner chat (the unnamed room): it can't be deleted, while a
+  // channel can, and deleting the profile's room would leave the envelope
+  // undecryptable and the avatar's attachment row gone. Both partners run
+  // this same rule, so they still agree.
+  for (final r in shared) {
+    if (r.name.isEmpty) return r;
+  }
   return shared.isEmpty ? null : shared.first;
 }
 
@@ -60,29 +66,13 @@ Future<AttachmentDescriptor?> ensureAvatarUploaded({
   final file = File(avatarPath);
   if (!file.existsSync()) return null;
   final bytes = await file.readAsBytes();
-  final enc = await encryptFileBytes(bytes);
-  final blobKey = await uploadCiphertext(
+  final descriptor = await uploadSquareImage(
     conn: conn,
     roomId: room.roomId,
-    ciphertext: enc.ciphertext,
-  );
-  final thumb = await buildImageThumbnail(
-    bytes,
-    maxEdge: 128,
-    maxThumbBytes: 12 * 1024,
-  );
-  final descriptor = AttachmentDescriptor(
-    blobKey: blobKey,
-    contentKeyB64: base64.encode(enc.key),
-    nonceB64: base64.encode(enc.nonce),
-    mime: 'image/jpeg',
+    jpeg: bytes,
     filename: 'avatar.jpg',
-    size: bytes.length,
-    width: thumb.width,
-    height: thumb.height,
-    durationMs: null,
-    thumbB64: base64.encode(thumb.jpeg),
   );
+  final blobKey = descriptor.blobKey;
   await cache.setAvatar(descriptor, blobKey);
   return descriptor;
 }

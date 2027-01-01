@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:littlelove/conversation/message_content.dart';
 import 'package:littlelove/conversation/room_key_cache.dart';
 import 'package:littlelove/conversation/send_fanout.dart';
 import 'package:littlelove/identity/keypair.dart';
@@ -74,5 +75,28 @@ void main() {
       cache: RoomKeyCache(),
     );
     expect(frame.bodies.keys.toSet(), {base64.encode(me.x25519PublicKey)});
+  });
+
+  test('the frame says what the message is, never what it says', () async {
+    final me = await _identityFromByte(11);
+    final partner = await _identityFromByte(12);
+    final room = Room(
+      roomId: 'r1',
+      name: '',
+      members: [memberOf(me, 'court'), memberOf(partner, 'kaitlyn')],
+      createdAt: DateTime.utc(2026, 6, 10),
+    );
+    Future<SendFrame> frameOf(MessageContent c) => buildSendFrame(
+      room: room,
+      me: me,
+      selfUsername: 'court',
+      plaintext: c.encode(),
+      cache: RoomKeyCache(),
+    );
+
+    expect((await frameOf(const TextContent('hi'))).notify, SendNotify.message);
+    final unsend = await frameOf(const DeleteContent(targetId: '01JT'));
+    expect(unsend.notify, SendNotify.silent);
+    expect(unsend.unsends, '01JT');
   });
 }

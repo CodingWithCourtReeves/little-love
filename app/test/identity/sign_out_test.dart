@@ -5,9 +5,15 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:littlelove/app_lock/app_lock_settings.dart';
+import 'package:littlelove/attachment/attachment_descriptor.dart';
+import 'package:littlelove/attachment/media_upload.dart';
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:littlelove/attachment/staged_attachment.dart';
 import 'package:littlelove/conversation/link_preview.dart';
 import 'package:littlelove/conversation/composer_draft.dart';
+import 'package:littlelove/conversation/draft_preview_state.dart';
+import 'package:littlelove/conversation/room_hydration_state.dart';
 import 'package:littlelove/conversation/message_db.dart';
 import 'package:littlelove/conversation/staged_media_store.dart';
 import 'package:littlelove/conversation/message_search.dart';
@@ -15,11 +21,19 @@ import 'package:littlelove/identity/account_local.dart';
 import 'package:littlelove/identity/keystore.dart';
 import 'package:littlelove/identity/providers.dart';
 import 'package:littlelove/identity/sign_out.dart';
+import 'package:littlelove/inbox/read_report.dart';
 import 'package:littlelove/inbox/read_state_store.dart';
+import 'package:littlelove/inbox/server_unread.dart';
 import 'package:littlelove/outbox/outbox_store.dart';
+import 'package:littlelove/push/push_bootstrap.dart';
+import 'package:littlelove/push/push_registration.dart';
+import 'package:littlelove/wire/frames.dart';
+import 'package:littlelove/wire/live_connection.dart';
 import 'package:littlelove/pairing/deep_link.dart';
 import 'package:littlelove/wire/message.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../support/fake_push.dart';
 
 /// Pure-async stores (no `dart:io`): real file I/O never completes inside the
 /// `testWidgets` fake-async zone, which would hang `signOut`'s awaits. These
@@ -31,6 +45,18 @@ class _NoopAccountStore extends AccountLocalStore {
   Future<LocalAccount?> load() async => null;
   @override
   Future<void> delete() async {}
+}
+
+/// An account file that can't be deleted.
+class _StuckAccountStore extends _NoopAccountStore {
+  @override
+  Future<void> delete() async => throw const FileSystemException('stuck');
+}
+
+class _StuckKeystore extends InMemoryKeystore {
+  @override
+  Future<void> delete(String key) async =>
+      throw const FileSystemException('stuck');
 }
 
 class _NoopReadStateStore extends ReadStateStore {
@@ -58,6 +84,8 @@ class _GatedOutbox implements OutboxStore {
     required String roomId,
     required Map<String, String> bodies,
     DateTime? createdAt,
+    SendNotify? notify,
+    String? unsends,
   }) async {}
 
   @override
@@ -82,6 +110,22 @@ class _GatedOutbox implements OutboxStore {
 /// or a new account on this device could read the previous user's decrypted
 /// messages.
 class _FakeMessageDb implements MessageDb {
+  @override
+  Future<Map<String, String>> pendingReads() async => const {};
+  @override
+  Future<void> savePendingRead(String roomId, String upTo) async {}
+  @override
+  Future<void> removePendingRead(String roomId, String upTo) async {}
+
+  @override
+  Future<List<MediaUpload>> uploads() async => const [];
+  @override
+  Future<void> addUpload(MediaUpload upload) async {}
+  @override
+  Future<bool> updateUpload(MediaUpload upload) async => false;
+  @override
+  Future<bool> removeUpload(String clientMsgId) async => false;
+
   bool cleared = false;
 
   @override
@@ -99,7 +143,20 @@ class _FakeMessageDb implements MessageDb {
     required String requestedBy,
   }) async {}
   @override
-  Future<void> applyReaction(String t, String u, String e) async {}
+  Future<void> deleteForMe(String targetId) async {}
+  @override
+  Future<Set<String>> deletedForMeIds() async => const {};
+  @override
+  Future<Set<String>> roomIds() async => const {};
+  @override
+  Future<List<AttachmentDescriptor>> purgeRoom(String roomId) async => const [];
+  @override
+  Future<void> applyReaction(
+    String t,
+    String u,
+    String e, {
+    int photo = 0,
+  }) async {}
   @override
   Future<void> applyEdit(
     String targetId, {
@@ -115,12 +172,21 @@ class _FakeMessageDb implements MessageDb {
   Future<List<SearchHit>> search(
     String query, {
     String? roomId,
+    String? from,
     int limit = 50,
+    SearchOrder order = SearchOrder.relevance,
   }) async => const [];
   @override
   Future<ComposerDraft?> draftFor(String roomId) async => null;
   @override
   Future<void> saveDraft(String roomId, ComposerDraft draft) async {}
+}
+
+class _FakePathProvider extends PathProviderPlatform {
+  _FakePathProvider(this.dir);
+  final String dir;
+  @override
+  Future<String?> getApplicationSupportPath() async => dir;
 }
 
 /// Mount a trivial Consumer purely to capture a real [WidgetRef] for
@@ -149,10 +215,23 @@ void main() {
   // zone (real platform-channel I/O never completes here).
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
-  List<Override> baseOverrides(OutboxStore outbox, MessageDb messageDb) => [
+  List<Override> baseOverrides(
+    OutboxStore outbox,
+    MessageDb messageDb, {
+    bool realMediaWipe = false,
+    bool rebuildReadStateStore = false,
+    bool realPush = false,
+  }) => [
+    // Real file I/O never completes in the testWidgets fake-async zone.
+    if (!realMediaWipe)
+      attachmentCacheWipeProvider.overrideWithValue(() async {}),
+    if (!realPush) pushUnregisterProvider.overrideWithValue(() async {}),
     keystoreProvider.overrideWithValue(InMemoryKeystore()),
     accountLocalStoreProvider.overrideWithValue(_NoopAccountStore()),
-    readStateStoreProvider.overrideWithValue(_NoopReadStateStore()),
+    if (rebuildReadStateStore)
+      readStateStoreProvider.overrideWith((_) => _NoopReadStateStore())
+    else
+      readStateStoreProvider.overrideWithValue(_NoopReadStateStore()),
     outboxStoreProvider.overrideWith((_) async => outbox),
     messageDbProvider.overrideWith((_) async => messageDb),
   ];
@@ -195,6 +274,144 @@ void main() {
     expect(messageDb.cleared, isTrue);
   });
 
+  testWidgets('signOut stops notifications before anything is wiped, and only '
+      'the next account starts them again', (t) async {
+    LocalAccount account(String username) => LocalAccount(
+      username: username,
+      ed25519PubBase64: '',
+      x25519PubBase64: '',
+      createdAt: DateTime.utc(2026),
+    );
+    LocalAccount? signedIn = account('court');
+    final push = FakePushService();
+    final outbox = _GatedOutbox(Future<void>.value());
+    final ref = await _mountRef(t, [
+      ...baseOverrides(outbox, _FakeMessageDb(), realPush: true),
+      accountProvider.overrideWith((_) async => signedIn),
+      pushServiceProvider.overrideWithValue(push),
+      deviceIdStoreProvider.overrideWithValue(MemoryDeviceIds()),
+      liveConnectionProvider.overrideWith(
+        (_) => Completer<LiveConnection>().future,
+      ),
+    ]);
+    // The home screen is still up, and watching, all through a sign-out.
+    final sub = ProviderScope.containerOf(
+      t.element(find.byType(SizedBox)),
+    ).listen(pushBootstrapProvider, (_, _) {});
+    addTearDown(sub.close);
+    await t.pumpAndSettle();
+    expect(push.calls, ['requestPermission']);
+
+    push.onUnregister = () => expect(outbox.cleared, isFalse);
+    signedIn = null;
+    await signOut(ref);
+    await t.pumpAndSettle();
+    expect(push.calls, ['requestPermission', 'unregister']);
+
+    signedIn = account('kaitlyn');
+    ref.invalidate(accountProvider);
+    await t.pumpAndSettle();
+    expect(push.calls, [
+      'requestPermission',
+      'unregister',
+      'requestPermission',
+    ]);
+  });
+
+  /// Sign out with one step failing, and return what iOS was asked to do.
+  Future<List<String>> failedSignOut(WidgetTester t, Override failing) async {
+    final push = FakePushService();
+    final ref = await _mountRef(t, [
+      ...baseOverrides(
+        _GatedOutbox(Future<void>.value()),
+        _FakeMessageDb(),
+        realPush: true,
+      ),
+      failing,
+      accountProvider.overrideWith(
+        (_) async => LocalAccount(
+          username: 'court',
+          ed25519PubBase64: '',
+          x25519PubBase64: '',
+          createdAt: DateTime.utc(2026),
+        ),
+      ),
+      pushServiceProvider.overrideWithValue(push),
+      deviceIdStoreProvider.overrideWithValue(MemoryDeviceIds()),
+      liveConnectionProvider.overrideWith(
+        (_) => Completer<LiveConnection>().future,
+      ),
+    ]);
+    final sub = ProviderScope.containerOf(
+      t.element(find.byType(SizedBox)),
+    ).listen(pushBootstrapProvider, (_, _) {});
+    addTearDown(sub.close);
+    await t.pumpAndSettle();
+
+    await expectLater(signOut(ref), throwsA(isA<FileSystemException>()));
+    await t.pumpAndSettle();
+    return push.calls;
+  }
+
+  testWidgets('a sign-out that fails with the account intact leaves '
+      'notifications working', (t) async {
+    final calls = await failedSignOut(
+      t,
+      keystoreProvider.overrideWithValue(_StuckKeystore()),
+    );
+    expect(calls, ['requestPermission', 'unregister', 'requestPermission']);
+  });
+
+  testWidgets('a sign-out that fails once the key is gone never registers the '
+      'phone again', (t) async {
+    final calls = await failedSignOut(
+      t,
+      accountLocalStoreProvider.overrideWithValue(_StuckAccountStore()),
+    );
+    expect(calls, ['requestPermission', 'unregister']);
+  });
+
+  testWidgets('signOut drops the unread counts and the reads on their way', (
+    t,
+  ) async {
+    final ref = await _mountRef(
+      t,
+      baseOverrides(_GatedOutbox(Future<void>.value()), _FakeMessageDb()),
+    );
+    ref.read(serverUnreadProvider.notifier).set('room1', 3);
+    ref.read(readReportProvider.notifier)
+      ..received('room1', '01JA')
+      ..report('room1');
+    expect(ref.read(freshUnreadProvider), isNotEmpty);
+
+    await signOut(ref);
+    await t.pumpAndSettle();
+    expect(ref.read(serverUnreadProvider), isEmpty);
+    expect(ref.read(freshUnreadProvider), isEmpty);
+    expect(ref.read(readReportProvider), isEmpty);
+  });
+
+  testWidgets('signOut gives the next account a fresh read-state store', (
+    t,
+  ) async {
+    // [ReadStateStore.clear] closes its instance to late saves for good, so the
+    // next account on this device needs a new one or its markers never save.
+    final ref = await _mountRef(
+      t,
+      baseOverrides(
+        _GatedOutbox(Future<void>.value()),
+        _FakeMessageDb(),
+        rebuildReadStateStore: true,
+      ),
+    );
+    final before = ref.read(readStateStoreProvider);
+
+    await signOut(ref);
+    await t.pumpAndSettle();
+
+    expect(identical(ref.read(readStateStoreProvider), before), isFalse);
+  });
+
   testWidgets('signOut drops staged (unsent) media from memory', (t) async {
     final ref = await _mountRef(
       t,
@@ -215,6 +432,50 @@ void main() {
     expect(ref.read(stagedMediaProvider('r1')), isEmpty);
   });
 
+  testWidgets('signOut forgets draft previews and loaded-history flags', (
+    t,
+  ) async {
+    final ref = await _mountRef(
+      t,
+      baseOverrides(_GatedOutbox(Future<void>.value()), _FakeMessageDb()),
+    );
+    ref
+        .read(draftPreviewProvider('r1').notifier)
+        .set(const ComposerDraft(text: 'for your eyes only'));
+    ref.read(roomHydratedProvider('r1').notifier).markHydrated();
+
+    await signOut(ref);
+    await t.pumpAndSettle();
+
+    // The next account must not see the last one's draft text on a row.
+    expect(ref.read(draftPreviewProvider('r1')), isNull);
+    expect(ref.read(roomHydratedProvider('r1')), isFalse);
+  });
+
+  testWidgets('signOut puts the Face ID lock back to its defaults', (t) async {
+    SharedPreferences.setMockInitialValues({
+      'appLock.enabled': false,
+      'appLock.lockAfter': 'oneHour',
+    });
+    final ref = await _mountRef(
+      t,
+      baseOverrides(_GatedOutbox(Future<void>.value()), _FakeMessageDb()),
+    );
+    await ref
+        .read(appLockSettingsProvider.notifier)
+        .setLockAfter(LockAfter.oneHour);
+
+    await signOut(ref);
+    await t.pumpAndSettle();
+
+    final settings = ref.read(appLockSettingsProvider);
+    expect(settings.enabled, isTrue);
+    expect(settings.lockAfter, LockAfter.oneMinute);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getBool('appLock.enabled'), isNull);
+    expect(prefs.getString('appLock.lockAfter'), isNull);
+  });
+
   testWidgets('signOut preserves a captured pair-link code', (t) async {
     final outbox = _GatedOutbox(Future<void>.value());
     final ref = await _mountRef(t, baseOverrides(outbox, _FakeMessageDb()));
@@ -230,5 +491,43 @@ void main() {
     await t.pumpAndSettle();
 
     expect(ref.read(pendingPairCodeProvider), 'amber-fern-locket-tide');
+  });
+
+  testWidgets('sign-out deletes downloaded media, including channel pictures', (
+    t,
+  ) async {
+    final saved = PathProviderPlatform.instance;
+    final tmp = Directory.systemTemp.createTempSync('signout_media');
+    PathProviderPlatform.instance = _FakePathProvider(tmp.path);
+    addTearDown(() {
+      PathProviderPlatform.instance = saved;
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    final media = File('${tmp.path}/attachments/blob.jpg');
+    await t.runAsync(() async {
+      await media.create(recursive: true);
+    });
+    final ref = await _mountRef(
+      t,
+      baseOverrides(
+        _GatedOutbox(Future<void>.value()),
+        _FakeMessageDb(),
+        realMediaWipe: true,
+      ),
+    );
+
+    // Real file I/O completes in the real zone but its continuations run in
+    // the fake-async zone, so alternate real waits with pumps until it settles.
+    var done = false;
+    final fut = signOut(ref).then((_) => done = true);
+    for (var i = 0; i < 200 && !done; i++) {
+      await t.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await t.pump();
+    }
+    await fut;
+
+    expect(Directory('${tmp.path}/attachments').existsSync(), isFalse);
   });
 }

@@ -22,6 +22,7 @@ async fn insert_and_replay_per_recipient() {
                 body: body.into(),
                 ts,
                 read: false,
+                counts: true,
             })
             .await
             .unwrap();
@@ -64,6 +65,7 @@ async fn since_message_id_skips_replay_at_or_before() {
                 body: body.into(),
                 ts,
                 read: false,
+                counts: true,
             })
             .await
             .unwrap();
