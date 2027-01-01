@@ -145,6 +145,18 @@ Both partners hold the room key, so either one can craft any encrypted body.
   under the account's lock, or an older count can land last.
 - Anything delivered "live only" has a replay/backfill path for a peer that
   was offline.
+- A room's high-water mark (where catching up starts) means everything up to it
+  is saved. Only a replayed message moves it, once all before it are saved.
+  Saving a live message or my own echo never does: that is how messages sent
+  while a phone was offline got lost. So a live message comes again on the next
+  connection, and applying anything twice, or an older edit, reaction or target
+  after a newer one, must change nothing, even for a moment (`ChangeSlot`).
+- One room's messages are applied one at a time, in the order they came, so one
+  can wait behind a long catch-up. What can't wait goes before the queue: my
+  echo takes its outbox row away at once, or a lost connection sends it twice.
+  What must not run early goes inside: a message is only read once it's applied.
+- The server never leaves a message out of a replay; if it can't send one, it
+  stops there.
 - Debounced timers re-check their preconditions when they fire.
 - A trigger or query on `messages_fts` only removes a row the index holds
   (`deleted = 0`). Removing one it doesn't hold fails the statement with

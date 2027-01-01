@@ -150,7 +150,18 @@ Future<ProviderContainer> _container({
       ...overrides,
     ],
   );
-  addTearDown(container.dispose);
+  addTearDown(() async {
+    // Or the router may still be writing when the db is closed after this. A
+    // test that leaves a message held on purpose gives up waiting.
+    if (container.exists(roomMessageRouterProvider)) {
+      await pumpEventQueue();
+      await container
+          .read(roomMessageRouterProvider)
+          .idle()
+          .timeout(const Duration(seconds: 2), onTimeout: () {});
+    }
+    container.dispose();
+  });
   await container.read(liveConnectionProvider.future);
   await container.read(currentIdentityProvider.future);
   await container.read(messageDbProvider.future);
@@ -199,11 +210,12 @@ Future<void> outboxDrained(OutboxStore outbox) async {
   throw StateError('outbox not drained');
 }
 
-/// The router writes the local projection after the store, and advances the
-/// high-water mark last, so waiting on it means the DB work has finished.
+/// The router writes the local projection after the store: wait until [id] is
+/// saved there.
 Future<void> dbSettledAt(MessageDb db, String roomId, String id) async {
   for (var i = 0; i < 2000; i++) {
-    if (await db.highWaterMark(roomId) == id) return;
+    final saved = await db.messagesFor(roomId);
+    if (saved.any((m) => m.id == id)) return;
     await Future<void>.delayed(const Duration(milliseconds: 1));
   }
   throw StateError('db never reached $id');
@@ -1849,6 +1861,7 @@ void main() {
         roomId: 'room1',
       );
     }
+    await messageDb.advanceHighWaterMark('room1', '01B');
     final container = await _container(
       conn: conn,
       me: me,

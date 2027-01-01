@@ -261,14 +261,17 @@ void main() {
     expect((await db.messagesFor('room1')).single.edited, isTrue);
   });
 
-  test('highWaterMark returns the max stored id per room, null when '
-      'empty', () async {
+  test('the high-water mark is per room, never moves back, and saving a '
+      'message leaves it alone', () async {
     final db = await freshDb();
+    await db.upsert(msg('01Z'), roomId: 'room1');
+    await db.reconcile('c1', msg('01Y'));
     expect(await db.highWaterMark('room1'), isNull);
-    await db.upsert(msg('01A'), roomId: 'room1');
-    await db.upsert(msg('01C'), roomId: 'room1');
-    await db.upsert(msg('01B'), roomId: 'room1');
+
+    await db.advanceHighWaterMark('room1', '01C');
+    await db.advanceHighWaterMark('room1', '01B');
     expect(await db.highWaterMark('room1'), '01C');
+    expect(await db.highWaterMark('room2'), isNull);
   });
 
   test('persists and reloads replyTo', () async {
@@ -782,14 +785,6 @@ void main() {
       expect(await raw.query('messages'), isEmpty);
     });
 
-    test('a replay of a deleted-for-me id still advances the high-water-'
-        'mark', () async {
-      final db = await freshDb();
-      await db.deleteForMe('01Z');
-      await db.upsert(msg('01Z', from: 'bob'), roomId: 'room1');
-      expect(await db.highWaterMark('room1'), '01Z');
-    });
-
     test('a restored draft drops its reply chip once the quoted message was '
         'deleted for me', () async {
       final db = await freshDb();
@@ -890,6 +885,9 @@ void main() {
         // A pending edit for a room1 message that isn't stored (raced ahead).
         await db.applyEdit('01Z', requestedBy: 'bob', text: 'later');
         await db.upsert(inRoom('01Z', 'room1'), roomId: 'room1');
+
+        await db.advanceHighWaterMark('room1', '01Z');
+        await db.advanceHighWaterMark('room2', '01C');
 
         await db.purgeRoom('room1');
 

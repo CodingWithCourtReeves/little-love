@@ -1051,15 +1051,29 @@ async fn handle_subscribe(
             return;
         }
     };
+    let mut usernames: HashMap<i64, String> = HashMap::new();
     for row in rows {
-        let from_username = match lookup_full_account_by_id(store, row.from_account_id).await {
-            Ok(Some(a)) => a.username,
-            _ => continue,
+        // Stop at a message that can't be sent, rather than leave it out: the
+        // app takes each one it gets to mean it has everything before it, so it
+        // would never ask for that one again.
+        let from = match usernames.get(&row.from_account_id) {
+            Some(u) => u.clone(),
+            None => match lookup_full_account_by_id(store, row.from_account_id).await {
+                Ok(Some(a)) => {
+                    usernames.insert(row.from_account_id, a.username.clone());
+                    a.username
+                }
+                other => {
+                    warn!(room_id = %room_id, "replay: no sender: {:?}", other.err());
+                    send_error(tx, error_codes::INTERNAL, "");
+                    return;
+                }
+            },
         };
         let _ = tx.send(RoomServerFrame::Message {
             id: row.id,
             room_id: row.room_id,
-            from: from_username,
+            from,
             ts: row.ts,
             body: row.body,
             replayed: true,

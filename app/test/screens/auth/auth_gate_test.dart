@@ -8,6 +8,7 @@ import 'package:littlelove/attachment/attachment_descriptor.dart';
 import 'package:littlelove/attachment/media_upload.dart';
 import 'package:littlelove/conversation/link_preview.dart';
 import 'package:littlelove/conversation/composer_draft.dart';
+import 'package:littlelove/conversation/change_slot.dart';
 import 'package:littlelove/conversation/message_db.dart';
 import 'package:littlelove/conversation/message_search.dart';
 import 'package:littlelove/identity/account_local.dart';
@@ -99,6 +100,7 @@ class _FakeMessageDb implements MessageDb {
     String u,
     String e, {
     int photo = 0,
+    String? changeId,
   }) async {}
   @override
   Future<void> applyEdit(
@@ -106,11 +108,18 @@ class _FakeMessageDb implements MessageDb {
     required String requestedBy,
     required String text,
     LinkPreview? preview,
+    String? changeId,
   }) async {}
   @override
   Future<void> markRead(List<String> ids) async {}
   @override
   Future<String?> highWaterMark(String roomId) async => null;
+  @override
+  Future<void> advanceHighWaterMark(String roomId, String id) async {}
+  @override
+  Future<Map<String, String>> unsentBy() async => const {};
+  @override
+  Future<Map<ChangeSlot, String>> appliedChanges() async => const {};
   @override
   Future<List<SearchHit>> search(
     String query, {

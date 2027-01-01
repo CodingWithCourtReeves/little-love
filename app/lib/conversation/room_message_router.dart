@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../app_lock/looking.dart';
@@ -74,6 +75,14 @@ class RoomMessageRouter {
   Future<void> stop() async {
     _stopped = true;
     attach(_conn);
+    await idle();
+    _unsaved.clear();
+    _caughtUp.clear();
+  }
+
+  /// Returns once no frame is being handled.
+  @visibleForTesting
+  Future<void> idle() async {
     while (_handling.isNotEmpty) {
       await Future.wait([..._handling]);
     }
@@ -128,6 +137,33 @@ class RoomMessageRouter {
   /// before purging, so a write that got past the [_deletedRooms] check
   /// before the deletion can't land after the wipe.
   final Map<String, Set<Future<void>>> _applying = {};
+
+  /// The last message in line per room, see [_inTurn].
+  final Map<String, Future<void>> _turns = {};
+
+  /// Ids the server replayed that aren't saved here, per room: one being
+  /// handled, or one that couldn't be. The room's high-water mark stays before
+  /// them, so they are asked for again.
+  final Map<String, Set<String>> _unsaved = {};
+
+  /// How far each room's high-water mark has moved in this run of the app.
+  final Map<String, String> _caughtUp = {};
+
+  /// Run [work] once everything before it in [roomId] is done. Messages are
+  /// handled in the order the server sent them, or a reaction could look for
+  /// its message before that one is saved, and be lost.
+  Future<void> _inTurn(String roomId, Future<void> Function() work) async {
+    final before = _turns[roomId];
+    final done = Completer<void>();
+    _turns[roomId] = done.future;
+    await before;
+    try {
+      await work();
+    } finally {
+      if (identical(_turns[roomId], done.future)) _turns.remove(roomId);
+      done.complete();
+    }
+  }
 
   /// The room a room-scoped frame names, for the [_deletedRooms] check.
   /// Frames that never name a deleted room (room lists, profiles, calls,
@@ -441,6 +477,7 @@ class RoomMessageRouter {
         // Reported by the frame's own handler; here it only has to end.
       }
     }
+    _forgetCatchUp(roomId);
     await purgeRoomLocally(ref, roomId);
     // The purge forgot the published avatar (it may have lived in this
     // room); re-assert the profile so it lands in a room that exists.
@@ -471,7 +508,12 @@ class RoomMessageRouter {
         for (final row in await outbox.pending()) row.roomId,
       };
       for (final id in local) {
-        if (!known.contains(id)) await purgeRoomLocally(ref, id);
+        if (known.contains(id)) continue;
+        // In turn: a message still being saved would bring its mark back.
+        await _inTurn(id, () async {
+          _forgetCatchUp(id);
+          await purgeRoomLocally(ref, id);
+        });
       }
     } catch (e, st) {
       reportFault(e, st, context: 'room_sweep');
@@ -570,13 +612,19 @@ class RoomMessageRouter {
     if (_deletedRooms.contains(roomId)) return;
     if (ref.read(roomHydratedProvider(roomId))) return;
     final db = await ref.read(messageDbProvider.future);
+    // Before the rows, see [MessageStore.seedChanges].
+    final changes = await db.appliedChanges();
     final cached = await db.messagesFor(roomId);
     final deletedForMe = await db.deletedForMeIds();
+    final unsentBy = await db.unsentBy();
     // Deleted while the history loaded: don't rebuild the purged store.
     if (_deletedRooms.contains(roomId)) return;
     final store = ref.read(messageStoreProvider(roomId).notifier);
-    // Before Subscribe, so a replayed id I deleted for me can't re-enter.
+    // Before Subscribe, so a replay can't bring back what was deleted, or an
+    // older version of what was changed.
     store.seedDeletedForMe(deletedForMe);
+    store.seedUnsent(unsentBy);
+    store.seedChanges(changes);
     if (cached.isNotEmpty) {
       store.setAll([
         for (final m in cached)
@@ -658,13 +706,26 @@ class RoomMessageRouter {
   }
 
   Future<void> _ingestMessage(MessageFrame f) async {
-    // My own live self-copy says nothing about what I've read.
-    if (f.clientMsgId != null) return _ingestContent(f);
-    ref.read(readReportProvider.notifier).received(f.roomId, f.id);
-    await _ingestContent(f);
+    if (f.clientMsgId case final clientMsgId?) {
+      // The server has it, so it must never be sent again. Not in turn: behind
+      // a long catch-up, a lost connection would send it twice. If the app dies
+      // before the message is saved, catching up brings it.
+      final confirmed = _confirmSent(clientMsgId)..ignore();
+      return _inTurn(f.roomId, () async {
+        await confirmed;
+        await _ingestContent(f);
+      });
+    }
+    await _inTurn(f.roomId, () async {
+      await _ingestContent(f);
+      // Whatever it was, a row, a reaction, an edit or a kind this build can't
+      // read, reading the chat covers it from now on. Not before: it may have
+      // waited its turn, unseen.
+      if (_deletedRooms.contains(f.roomId)) return;
+      ref.read(readReportProvider.notifier).received(f.roomId, f.id);
+    });
     if (_deletedRooms.contains(f.roomId)) return;
-    // Whatever it was, a row, a reaction, an edit or a kind this build can't
-    // read: in the open chat it is read now. Otherwise the server could go on
+    // In the open chat it is read now. Otherwise the server could go on
     // counting it, and every push after would say so.
     if (f.replayed) {
       // Debounced, so a full replay burst sends one MarkRead.
@@ -674,7 +735,34 @@ class RoomMessageRouter {
     }
   }
 
+  /// My own message came back from the server: nothing may send it again. Its
+  /// bubble stays as it is until its turn, which gives it its server id:
+  /// "sent" offers Unsend and Edit, and those have to name it.
+  Future<void> _confirmSent(String clientMsgId) async {
+    try {
+      // First: an upload left behind, with no outbox row, would be queued again.
+      final db = await ref.read(messageDbProvider.future);
+      await db.removeUpload(clientMsgId);
+    } finally {
+      final outbox = await ref.read(outboxStoreProvider.future);
+      await outbox.remove(clientMsgId);
+    }
+  }
+
+  /// Everything saved here of [roomId] is about to be wiped, so none of it
+  /// counts as caught up on any more.
+  void _forgetCatchUp(String roomId) {
+    _unsaved.remove(roomId);
+    _caughtUp.remove(roomId);
+  }
+
   Future<void> _ingestContent(MessageFrame f) async {
+    if (f.replayed) {
+      // Asked for twice: subscribing again can happen while still catching up.
+      final caughtUp = _caughtUp[f.roomId];
+      if (caughtUp != null && f.id.compareTo(caughtUp) <= 0) return;
+      _unsaved.putIfAbsent(f.roomId, () => {}).add(f.id);
+    }
     final inbox = ref.read(inboxStateProvider);
     Room? room;
     for (final r in inbox.rooms) {
@@ -700,18 +788,27 @@ class RoomMessageRouter {
     final content = plaintext == cannotDecryptSentinel
         ? const TextContent(cannotDecryptSentinel)
         : MessageContent.decode(plaintext);
-    await _applyContent(f, room, content);
+    await _applyContent(f, room, content, catchingUp: f.replayed);
   }
 
   /// Everything after decrypt+decode: route [content] into the store and the
   /// local projection. Also used by [_hydrate] to re-apply a cached row whose
   /// kind an older build couldn't read. Tracked in [_applying] while it runs.
+  ///
+  /// [catchingUp]: the server replayed it, so the room's high-water mark can
+  /// move to it once it and everything before it is saved.
   Future<void> _applyContent(
     MessageFrame f,
     Room room,
-    MessageContent content,
-  ) async {
-    final work = _applyContentNow(f, room, content);
+    MessageContent content, {
+    bool catchingUp = false,
+  }) async {
+    Future<void> apply() async {
+      final saved = await _applyContentNow(f, room, content);
+      if (saved && catchingUp) await _caughtUpOn(f);
+    }
+
+    final work = apply();
     final inFlight = _applying.putIfAbsent(f.roomId, () => {})..add(work);
     try {
       await work;
@@ -720,7 +817,19 @@ class RoomMessageRouter {
     }
   }
 
-  Future<void> _applyContentNow(
+  /// [f] is saved. Move the room's high-water mark to it, unless one before it
+  /// isn't. The server replays in id order, and only from the mark on.
+  Future<void> _caughtUpOn(MessageFrame f) async {
+    final unsaved = _unsaved[f.roomId]?..remove(f.id);
+    if (unsaved != null && unsaved.any((id) => id.compareTo(f.id) < 0)) return;
+    final db = await ref.read(messageDbProvider.future);
+    await db.advanceHighWaterMark(f.roomId, f.id);
+    _caughtUp[f.roomId] = f.id;
+  }
+
+  /// False if nothing was done with it, because its room was deleted or the
+  /// account is signing out.
+  Future<bool> _applyContentNow(
     MessageFrame f,
     Room room,
     MessageContent content,
@@ -730,17 +839,16 @@ class RoomMessageRouter {
     // (it passed the guard in [_onFrame] first). Re-check after the last
     // await and before touching the store, which the purge just disposed.
     // Signing out needs no more than what is already being written.
-    if (_stopped || _deletedRooms.contains(f.roomId)) return;
+    if (_stopped || _deletedRooms.contains(f.roomId)) return false;
     final store = ref.read(messageStoreProvider(f.roomId).notifier);
     // A reaction isn't a timeline bubble: apply it onto its target and stop.
-    // The sender's own self-copy still rides the outbox, so drop that row on
-    // echo just like a normal send (otherwise the drain resends it).
     if (content is ReactionContent) {
       store.applyReaction(
         content.targetId,
         f.from,
         content.emoji,
         photo: content.photo,
+        changeId: f.id,
       );
       // The partner's reaction landing live in the open room gets a light tap
       // timed to its pop-in (#77). Same live-partner test as the chime
@@ -758,16 +866,12 @@ class RoomMessageRouter {
         f.from,
         content.emoji,
         photo: content.photo,
+        changeId: f.id,
       );
-      if (f.clientMsgId != null) {
-        final outbox = await ref.read(outboxStoreProvider.future);
-        await outbox.remove(f.clientMsgId!);
-      }
-      return;
+      return true;
     }
     // A kind this build doesn't understand: keep the raw plaintext hidden in the
-    // cache so a newer build can re-decode it. Never enters the timeline. The
-    // sender's echo still drops its outbox row.
+    // cache so a newer build can re-decode it. Never enters the timeline.
     if (content is UnsupportedContent) {
       await db.upsert(
         Msg(
@@ -781,63 +885,47 @@ class RoomMessageRouter {
         ),
         roomId: f.roomId,
       );
-      if (f.clientMsgId != null) {
-        final outbox = await ref.read(outboxStoreProvider.future);
-        await outbox.remove(f.clientMsgId!);
-      }
-      return;
+      return true;
     }
     // A channel update only means something in a channel. In the partner chat,
-    // or with nothing to change, it renders no row; still drop the outbox row.
+    // or with nothing to change, it renders no row.
     if (content is ChannelUpdateContent) {
       final account = await ref.read(accountProvider.future);
       final inChannel =
           account != null && room.shape(account.username) == RoomShape.chat;
       if (!inChannel || (content.picture == null && content.name == null)) {
-        if (f.clientMsgId != null) {
-          final outbox = await ref.read(outboxStoreProvider.future);
-          await outbox.remove(f.clientMsgId!);
-        }
-        return;
+        return true;
       }
     }
     // An unsend isn't a timeline bubble either: tombstone its target and stop.
     // Only the message's author may unsend it — `applyDelete` drops a delete
     // whose `requestedBy` doesn't match the target's author (a spoofed delete,
-    // possible because both partners share the room key). Same outbox cleanup
-    // on the sender's self-copy echo as a reaction.
+    // possible because both partners share the room key).
     if (content is DeleteContent) {
       store.applyDelete(content.targetId, requestedBy: f.from);
       await db.applyDelete(content.targetId, requestedBy: f.from);
-      if (f.clientMsgId != null) {
-        final outbox = await ref.read(outboxStoreProvider.future);
-        await outbox.remove(f.clientMsgId!);
-      }
-      return;
+      return true;
     }
     // An edit isn't a timeline bubble either: rewrite its target's text/preview
     // and stop. Only the message's author may edit it — `applyEdit` drops an edit
     // whose `requestedBy` doesn't match the target's author (a spoofed edit,
-    // possible because both partners share the room key). Same outbox cleanup on
-    // the sender's self-copy echo as a reaction/delete.
+    // possible because both partners share the room key).
     if (content is EditContent) {
       store.applyEdit(
         content.targetId,
         requestedBy: f.from,
         text: content.text,
         preview: content.preview,
+        changeId: f.id,
       );
       await db.applyEdit(
         content.targetId,
         requestedBy: f.from,
         text: content.text,
         preview: content.preview,
+        changeId: f.id,
       );
-      if (f.clientMsgId != null) {
-        final outbox = await ref.read(outboxStoreProvider.future);
-        await outbox.remove(f.clientMsgId!);
-      }
-      return;
+      return true;
     }
     // `read` is only set on the sender's own self-copy that the partner has
     // seen; replay it as the double-heart state. Otherwise default sent.
@@ -920,11 +1008,7 @@ class RoomMessageRouter {
     };
     // Live self-copy of our own message: swap the optimistic echo (keyed by
     // clientMsgId) for this authoritative row instead of appending a duplicate.
-    // The echo also confirms the server durably stored the send, so drop the
-    // persisted outbox row — the drain must not resend it on the next cycle.
     if (f.clientMsgId != null) {
-      final outbox = await ref.read(outboxStoreProvider.future);
-      await outbox.remove(f.clientMsgId!);
       store.reconcile(f.clientMsgId!, msg);
       await db.reconcile(f.clientMsgId!, msg);
     } else {
@@ -932,7 +1016,10 @@ class RoomMessageRouter {
       // update that adds their message, so the typing bubble collapses and the
       // new bubble appears in one layout pass instead of two (the second being
       // a separately-timed Typing:false frame) — which read as a flash.
-      ref.read(typingProvider(f.roomId).notifier).setTyping(false);
+      // Not for a replayed one: it was sent before they started typing.
+      if (!f.replayed) {
+        ref.read(typingProvider(f.roomId).notifier).setTyping(false);
+      }
       store.add(msg);
       await db.upsert(msg, roomId: f.roomId);
       // `clientMsgId == null && !replayed` is precisely a live partner message
@@ -969,6 +1056,7 @@ class RoomMessageRouter {
         }
       }
     }
+    return true;
   }
 
   /// Publish the "message arrived in another room" banner event. Called only on
