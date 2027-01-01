@@ -71,6 +71,16 @@ class Msg {
   /// ([reactionKey]); read them with [reactionsOn].
   final Map<String, String> reactions;
 
+  /// This message as it is in [messages] now, across the swap of its local id
+  /// for the server's. Null once it is gone.
+  Msg? liveIn(List<Msg> messages) {
+    for (final m in messages) {
+      if (m.id == id) return m;
+      if (clientMsgId != null && m.clientMsgId == clientMsgId) return m;
+    }
+    return null;
+  }
+
   /// The [reactions] key for [username]'s reaction on photo [photo]. The first
   /// photo keeps the plain username, as every stored reaction already has. `#`
   /// can't occur in a username (server/src/accounts.rs `username_ok`).

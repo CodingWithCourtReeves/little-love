@@ -5,6 +5,7 @@ import 'package:littlelove/attachment/attachment_descriptor.dart';
 import 'package:littlelove/attachment/media_uploader.dart';
 import 'package:littlelove/conversation/conversation_page.dart';
 import 'package:littlelove/conversation/message_store.dart';
+import 'package:littlelove/conversation/photo_grid_page.dart';
 import 'package:littlelove/conversation/reply_ref.dart';
 import 'package:littlelove/identity/account_local.dart';
 import 'package:littlelove/identity/providers.dart';
@@ -130,8 +131,11 @@ Future<(ProviderContainer, _Calls)> _open(WidgetTester tester, Msg m) async {
 
 Finder _photoAt(int i) => find.byKey(Key(i == 0 ? 'photo-g1' : 'photo-g1#$i'));
 
-Future<void> _settle(WidgetTester tester) =>
-    tester.pump(const Duration(milliseconds: 600));
+Future<void> _settle(WidgetTester tester) async {
+  for (var i = 0; i < 8; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+}
 
 void main() {
   group('two or three photos', () {
@@ -266,6 +270,21 @@ void main() {
       await tester.tap(_photoAt(0));
       await _settle(tester);
       expect(calls.opened, [('g1', 0)]);
+    });
+
+    testWidgets('the count opens them all, and replying there quotes the one '
+        'picked', (tester) async {
+      await _open(tester, _group(7));
+      await tester.tap(find.text('7 Photos'));
+      await _settle(tester);
+      expect(find.byType(PhotoGridPage), findsOneWidget);
+      await tester.longPress(find.byKey(const Key('grid-photo-2')));
+      await _settle(tester);
+      await tester.tap(find.byKey(const Key('action-reply')));
+      await _settle(tester);
+      expect(find.byType(PhotoGridPage), findsNothing);
+      expect(find.byKey(const Key('reply-cancel')), findsOneWidget);
+      expect(find.text('Photo'), findsOneWidget);
     });
 
     testWidgets('a mix of photos and videos is counted as items', (

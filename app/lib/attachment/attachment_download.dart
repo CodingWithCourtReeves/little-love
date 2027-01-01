@@ -89,6 +89,10 @@ Future<void> evictCachedAttachment(AttachmentDescriptor d) async {
   }
 }
 
+/// Downloads in progress, by blob key. A photo can be wanted twice at once (the
+/// chat and the viewer), and two would write over each other.
+final _fetching = <String, Future<File>>{};
+
 /// Fetch + decrypt the full file for [descriptor], returning a local plaintext
 /// file. Cached by `blob_key` (plus a real extension) under app-support so
 /// re-opening is instant. The content key/nonce come from the (already-
@@ -98,7 +102,22 @@ Future<File> fetchAndDecrypt({
   required AttachmentDescriptor descriptor,
   http.Client? httpClient,
   Duration timeout = const Duration(seconds: 60),
-}) async {
+}) {
+  final key = descriptor.blobKey;
+  // A block body: returning what `remove` returns would make this future wait
+  // for itself.
+  return _fetching[key] ??= _fetch(conn, descriptor, httpClient, timeout)
+      .whenComplete(() {
+        _fetching.remove(key);
+      });
+}
+
+Future<File> _fetch(
+  LiveConnection conn,
+  AttachmentDescriptor descriptor,
+  http.Client? httpClient,
+  Duration timeout,
+) async {
   final cached = await cachedMediaFile(descriptor);
   if (await cached.exists()) return cached;
 

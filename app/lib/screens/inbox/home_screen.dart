@@ -7,10 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../attachment/attachment_descriptor.dart';
-import '../../attachment/attachment_download.dart';
 import '../../attachment/attachment_upload.dart';
 import '../../attachment/media_uploader.dart';
-import '../../attachment/attachment_viewer.dart';
 import '../../audio/message_feedback.dart';
 import '../../attachment/file_crypto.dart';
 import '../../attachment/staged_attachment.dart';
@@ -21,6 +19,7 @@ import '../../conversation/message_content.dart';
 import '../../conversation/message_db.dart';
 import '../../conversation/reply_ref.dart';
 import '../../conversation/message_store.dart';
+import '../../conversation/photo_viewer.dart';
 import '../../channel/channel_picture.dart';
 import '../../channel/channel_tile.dart';
 import '../../channel/channel_update_sender.dart';
@@ -364,8 +363,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         onCancelSend: (clientMsgId) => _cancelSend(ref, room, clientMsgId),
         onDeleteForMe: (targetId) => _deleteForMe(ref, room, targetId),
         onTyping: (typing) => _sendTyping(ref, room, typing),
-        onOpenMedia: (msg, photo) =>
-            _openAttachment(ref, room, context, msg.media[photo]),
+        onOpenMedia: (msg, photo) => Navigator.of(context).push(
+          PhotoViewer.route(
+            roomId: room.roomId,
+            msg: msg,
+            photo: photo,
+            selfUsername: _me,
+          ),
+        ),
         onSendVoice: (rec, replyTo) =>
             _sendVoice(ref, room, context, rec, replyTo),
         // The partner DM is unnamed by definition; renaming it would give it a
@@ -769,43 +774,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (lower.endsWith('.mp4') || lower.endsWith('.mov')) return 'video/mp4';
     if (lower.endsWith('.png')) return 'image/png';
     return 'image/jpeg';
-  }
-
-  Future<void> _openAttachment(
-    WidgetRef ref,
-    Room room,
-    BuildContext context,
-    AttachmentDescriptor descriptor,
-  ) async {
-    final conn = ref.read(liveConnectionProvider).asData?.value;
-    if (conn == null) return;
-    // A modal barrier does double duty: it blocks repeated taps (which would
-    // each re-download the blob and push another viewer — the bug seen on a
-    // slow video) and shows a spinner so the wait doesn't feel frozen. The
-    // first open downloads + decrypts; later opens are instant (on-disk cache).
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
-    );
-    try {
-      final file = await fetchAndDecrypt(conn: conn, descriptor: descriptor);
-      if (!context.mounted) return;
-      Navigator.of(context).pop(); // dismiss the loader
-      await Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => AttachmentViewer(file: file, descriptor: descriptor),
-        ),
-      );
-    } catch (e) {
-      if (context.mounted) Navigator.of(context).pop();
-      debugPrint('open attachment failed: $e');
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not open attachment: $e')),
-        );
-      }
-    }
   }
 
   /// Send (or toggle off) a reaction to [targetId]. Applies optimistically to

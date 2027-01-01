@@ -1,9 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
-import 'package:emoji_picker_flutter/emoji_picker_flutter.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
@@ -15,8 +13,6 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../attachment/attachment_descriptor.dart';
-import '../attachment/attachment_download.dart';
-import '../attachment/media_actions.dart';
 import '../attachment/staged_attachment.dart';
 import '../diagnostics/crash_reporting.dart';
 import '../audio/message_feedback.dart';
@@ -56,10 +52,12 @@ import 'link_preview.dart';
 import 'love_tap.dart';
 import 'love_tap_button.dart';
 import 'message_db.dart';
+import 'message_menu.dart';
 import 'message_search.dart';
 import 'message_search_page.dart';
 import 'message_store.dart';
 import 'partner_status_line.dart';
+import 'photo_grid_page.dart';
 import 'photo_group.dart';
 import 'photo_tile.dart';
 import 'reaction_badge.dart';
@@ -69,6 +67,7 @@ import 'reply_quote.dart';
 import 'reply_ref.dart';
 import 'search_match_bar.dart';
 import 'search_terms.dart';
+import 'save_media.dart';
 import 'send_issue_caption.dart';
 import 'shared_media_page.dart';
 import 'staged_media_store.dart';
@@ -84,10 +83,6 @@ typedef RetryCallback = void Function(String clientMsgId);
 /// [photo] is which one of a group; 0 for any other message.
 typedef ReactCallback =
     void Function(String targetMessageId, String emoji, int photo);
-
-/// Quick-tap reactions in the long-press bar, Telegram style. The first is the
-/// double-tap default.
-const _quickReactions = ['❤️', '👍', '😂', '😮', '😢', '🙏'];
 
 class _SendIntent extends Intent {
   const _SendIntent();
@@ -736,26 +731,6 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
   bool _isSaveableMedia(Msg m) {
     final a = m.attachment;
     return a != null && (a.mime.startsWith('image/') || a.isVideo);
-  }
-
-  /// Decrypt the attachment to a local file (cached after the first fetch),
-  /// then save it to the camera roll. Toasts on success/failure.
-  Future<void> _saveAttachments(List<AttachmentDescriptor> items) async {
-    final conn = ref.read(liveConnectionProvider).asData?.value;
-    if (conn == null) return;
-    try {
-      for (final att in items) {
-        final file = await fetchAndDecrypt(conn: conn, descriptor: att);
-        await saveToGallery(file, att);
-      }
-      if (mounted) showLoveToast(context, 'Saved to Photos', icon: Icons.check);
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text("Couldn't save: $e")));
-      }
-    }
   }
 
   /// The live message with [id] from the current buffer, or null if it isn't
@@ -1472,7 +1447,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     HapticFeedback.mediumImpact();
     final overlay = Overlay.of(context);
     final entry = OverlayEntry(
-      builder: (_) => _ReactionBarOverlay(
+      builder: (_) => MessageMenu(
         anchor: globalPos,
         timestamp: _formatFull(m.ts.toLocal(), use24h: _use24h),
         selected: m.reactionsOn(photo)[widget.selfUsername],
@@ -1506,7 +1481,13 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         onSaveMedia: isMedia
             ? () {
                 _dismissReactionBar();
-                _saveAttachments(_isPile(m) ? m.media : [m.media[photo]]);
+                unawaited(
+                  saveMedia(
+                    context,
+                    ref.read(mediaSaverProvider),
+                    _isPile(m) ? m.media : [m.media[photo]],
+                  ),
+                );
               }
             : null,
         // Deletes get a firmer buzz than the light tap on reply/react: they
@@ -1518,6 +1499,9 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
                 HapticFeedback.mediumImpact();
                 delete();
               },
+        saveLabel: _isPile(m)
+            ? 'Save ${mediaCountLabel(m.media)}'
+            : 'Save to Photos',
         // One message, so all of its photos go: say how many.
         deleteLabel: [
           unsends ? 'Unsend' : 'Delete',
@@ -1550,42 +1534,8 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
   }
 
   Future<void> _openReactionPicker(Msg m, {int photo = 0}) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: context.palette.bgSurface,
-      builder: (ctx) => SizedBox(
-        height: 320,
-        child: EmojiPicker(
-          onEmojiSelected: (category, emoji) {
-            Navigator.pop(ctx);
-            _react(m, emoji.emoji, photo: photo);
-          },
-          config: Config(
-            height: 320,
-            emojiViewConfig: EmojiViewConfig(
-              backgroundColor: context.palette.bgSurface,
-              columns: 7,
-              emojiSizeMax: 32,
-            ),
-            categoryViewConfig: CategoryViewConfig(
-              backgroundColor: context.palette.bgSurface,
-              indicatorColor: context.palette.accentUser,
-              iconColor: context.palette.textMuted,
-              iconColorSelected: context.palette.accentUser,
-            ),
-            bottomActionBarConfig: BottomActionBarConfig(
-              backgroundColor: context.palette.bgSurface,
-              buttonColor: context.palette.bgSurfaceAlt,
-              buttonIconColor: context.palette.accentUser,
-            ),
-            searchViewConfig: SearchViewConfig(
-              backgroundColor: context.palette.bgSurface,
-              buttonIconColor: context.palette.accentUser,
-            ),
-          ),
-        ),
-      ),
-    );
+    final emoji = await pickEmoji(context);
+    if (emoji != null && mounted) _react(m, emoji, photo: photo);
   }
 
   void _submitFromIntent() {
@@ -2190,7 +2140,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
           ? (d) => _showReactionBar(d.globalPosition, m, photo: photo)
           : null,
       onDoubleTap: widget.onReact != null
-          ? () => _react(m, _quickReactions.first, photo: photo)
+          ? () => _react(m, quickReactions.first, photo: photo)
           : null,
       child: bubble,
     );
@@ -2410,7 +2360,23 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     );
   }
 
-  void _openGroup(Msg m) => widget.onOpenMedia?.call(m, 0);
+  /// All of a pile, to open, react to, save or reply to one.
+  Future<void> _openGroup(Msg m) async {
+    final photo = await Navigator.of(context).push(
+      PhotoGridPage.route(
+        roomId: widget.roomId,
+        msg: m,
+        selfUsername: widget.selfUsername,
+        onOpen: (msg, photo) => widget.onOpenMedia?.call(msg, photo),
+        onReact: widget.onReact == null
+            ? null
+            : (msg, photo, emoji) => _react(msg, emoji, photo: photo),
+      ),
+    );
+    if (photo == null || !mounted) return;
+    final live = m.liveIn(ref.read(messageStoreProvider(widget.roomId)));
+    if (live != null) _startReply(live, photo: photo);
+  }
 
   Widget _bubbleContent(
     Msg m,
@@ -3699,332 +3665,6 @@ class _LinkPreviewCardState extends State<_LinkPreviewCard> {
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-/// Full-screen overlay holding the floating quick-reaction bar. A transparent
-/// layer behind it dismisses on tap-outside; the bar scales + fades in from the
-/// anchored bubble, Telegram style.
-class _ReactionBarOverlay extends StatefulWidget {
-  const _ReactionBarOverlay({
-    required this.anchor,
-    required this.timestamp,
-    required this.selected,
-    required this.showReactions,
-    required this.onPick,
-    required this.onMore,
-    required this.onReply,
-    required this.onCopy,
-    required this.onEdit,
-    required this.onDelete,
-    required this.deleteLabel,
-    required this.onDeleteForMe,
-    required this.onSaveMedia,
-    required this.onDismiss,
-  });
-  final Offset anchor;
-
-  /// The message's full date + time, shown as the actions panel's header (the
-  /// in-bubble stamp is hh:mm only).
-  final String timestamp;
-  final String? selected;
-  final bool showReactions;
-  final void Function(String emoji) onPick;
-  final VoidCallback onMore;
-  final VoidCallback? onReply;
-  final VoidCallback? onCopy;
-  final VoidCallback? onEdit;
-  final VoidCallback? onDelete;
-
-  /// "Unsend" when [onDelete] removes a confirmed message for both of us,
-  /// "Delete" when it cancels a send that never left this phone.
-  final String deleteLabel;
-  final VoidCallback? onDeleteForMe;
-  final VoidCallback? onSaveMedia;
-  final VoidCallback onDismiss;
-
-  @override
-  State<_ReactionBarOverlay> createState() => _ReactionBarOverlayState();
-}
-
-class _ReactionBarOverlayState extends State<_ReactionBarOverlay>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 160),
-  )..forward();
-
-  @override
-  void dispose() {
-    _c.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final size = MediaQuery.sizeOf(context);
-    final padding = MediaQuery.paddingOf(context);
-    const menuWidth = 296.0;
-    const reactionRow = 48.0 + 8.0; // bar + gap below it
-    final actionCount = _actionCount;
-    // The panel always shows (the timestamp header is always there).
-    final actionsHeight =
-        _timestampHeight +
-        (actionCount == 0 ? 0.0 : 1.0) +
-        actionCount * 44.0 +
-        8.0;
-    final totalHeight =
-        (widget.showReactions ? reactionRow : 0.0) + actionsHeight;
-    final left = (widget.anchor.dx - menuWidth / 2).clamp(
-      8.0,
-      size.width - menuWidth - 8.0,
-    );
-    // Prefer sitting just above the press point; if that would clip the top,
-    // flip below it. Then clamp so a tall menu never runs off either edge.
-    var top = widget.anchor.dy - totalHeight - 12;
-    if (top < padding.top + 8) top = widget.anchor.dy + 12;
-    top = top.clamp(
-      padding.top + 8,
-      (size.height - totalHeight - padding.bottom - 8).clamp(
-        padding.top + 8,
-        double.infinity,
-      ),
-    );
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: widget.onDismiss,
-          ),
-        ),
-        Positioned(
-          left: left,
-          top: top,
-          child: ScaleTransition(
-            scale: CurvedAnimation(parent: _c, curve: Curves.easeOutBack),
-            alignment: Alignment.topCenter,
-            child: FadeTransition(
-              opacity: _c,
-              child: SizedBox(
-                width: menuWidth,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (widget.showReactions) ...[
-                      _bar(),
-                      const SizedBox(height: 8),
-                    ],
-                    _actions(),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _bar() {
-    return Material(
-      key: const Key('reaction-bar'),
-      elevation: 8,
-      borderRadius: BorderRadius.circular(26),
-      color: context.palette.bgSurface,
-      surfaceTintColor: Colors.transparent,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final e in _quickReactions) _emojiButton(e),
-            _moreButton(),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _actions() {
-    return Material(
-      key: const Key('message-actions'),
-      elevation: 8,
-      borderRadius: BorderRadius.circular(14),
-      color: context.palette.bgSurface,
-      surfaceTintColor: Colors.transparent,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _timestampHeader(),
-            if (_actionCount > 0)
-              Divider(
-                height: 1,
-                color: context.palette.textMuted.withValues(alpha: 0.2),
-              ),
-            if (widget.onReply != null)
-              _actionItem(
-                key: 'action-reply',
-                icon: Icons.reply,
-                label: 'Reply',
-                onTap: widget.onReply!,
-              ),
-            if (widget.onCopy != null)
-              _actionItem(
-                key: 'action-copy',
-                icon: Icons.copy_outlined,
-                label: 'Copy',
-                onTap: widget.onCopy!,
-              ),
-            if (widget.onEdit != null)
-              _actionItem(
-                key: 'action-edit',
-                icon: Icons.edit_outlined,
-                label: 'Edit',
-                onTap: widget.onEdit!,
-              ),
-            if (widget.onSaveMedia != null)
-              _actionItem(
-                key: 'action-save-media',
-                icon: Icons.download_rounded,
-                label: 'Save to Photos',
-                onTap: widget.onSaveMedia!,
-              ),
-            if (widget.onDelete != null)
-              _actionItem(
-                key: 'action-delete',
-                icon: Icons.delete_outline,
-                label: widget.deleteLabel,
-                color: context.palette.warningTone,
-                onTap: widget.onDelete!,
-              ),
-            if (widget.onDeleteForMe != null)
-              _actionItem(
-                key: 'action-delete-for-me',
-                icon: Icons.delete_sweep_outlined,
-                label: 'Delete for Me',
-                color: context.palette.warningTone,
-                onTap: widget.onDeleteForMe!,
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// The timestamp row's text style, spelled out in full (not inherited) so
-  /// [_timestampHeight] can measure exactly what the row renders.
-  TextStyle get _timestampStyle => Theme.of(context).textTheme.bodyMedium!
-      .copyWith(fontSize: 12, color: context.palette.textMuted);
-
-  /// The timestamp row's height: its text measured at the system text size,
-  /// plus padding, never below the 30px it is at the default size. Shared by
-  /// the row and the menu's placement math, so large Dynamic Type neither
-  /// spills the row into the actions nor pushes the menu off screen.
-  double get _timestampHeight {
-    final painter = TextPainter(
-      text: TextSpan(text: widget.timestamp, style: _timestampStyle),
-      textDirection: TextDirection.ltr,
-      textScaler: MediaQuery.textScalerOf(context),
-      maxLines: 1,
-    )..layout();
-    final height = painter.height + 16;
-    painter.dispose();
-    return math.max(30, height);
-  }
-
-  /// How many action rows the panel shows under the timestamp. The single
-  /// source for both the layout height and the divider.
-  int get _actionCount =>
-      (widget.onReply != null ? 1 : 0) +
-      (widget.onCopy != null ? 1 : 0) +
-      (widget.onEdit != null ? 1 : 0) +
-      (widget.onSaveMedia != null ? 1 : 0) +
-      (widget.onDelete != null ? 1 : 0) +
-      (widget.onDeleteForMe != null ? 1 : 0);
-
-  /// Non-interactive first row of the actions panel: when the message was sent.
-  Widget _timestampHeader() {
-    return Container(
-      key: const Key('message-timestamp'),
-      height: _timestampHeight,
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      alignment: Alignment.centerLeft,
-      child: Text(
-        widget.timestamp,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: _timestampStyle,
-      ),
-    );
-  }
-
-  Widget _actionItem({
-    required String key,
-    required IconData icon,
-    required String label,
-    required VoidCallback onTap,
-    Color? color,
-  }) {
-    final c = color ?? context.palette.textPrimary;
-    return InkWell(
-      key: Key(key),
-      onTap: onTap,
-      child: Container(
-        height: 44,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(label, style: TextStyle(fontSize: 16, color: c)),
-            ),
-            Icon(icon, size: 20, color: c),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _emojiButton(String emoji) {
-    final isSelected = emoji == widget.selected;
-    return GestureDetector(
-      onTap: () => widget.onPick(emoji),
-      child: Container(
-        width: 40,
-        height: 40,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: isSelected
-              ? context.palette.accentUser.withValues(alpha: 0.18)
-              : Colors.transparent,
-          shape: BoxShape.circle,
-        ),
-        child: Text(
-          emoji,
-          textAlign: TextAlign.center,
-          style: const TextStyle(
-            fontSize: 24,
-            height: 1.0,
-            leadingDistribution: TextLeadingDistribution.even,
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _moreButton() {
-    return GestureDetector(
-      onTap: widget.onMore,
-      child: Container(
-        width: 40,
-        height: 40,
-        alignment: Alignment.center,
-        child: Icon(Icons.add, color: context.palette.textMuted),
       ),
     );
   }
