@@ -552,11 +552,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         clientMsgId: clientMsgId,
       );
       final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
+      await store.enqueueFrame(frame);
     } catch (e, st) {
       // Nothing was durably enqueued, so there's no outbox row to retry from —
       // drop the optimistic bubble rather than leaving an un-retryable failure.
@@ -626,11 +622,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         clientMsgId: clientMsgId,
       );
       final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
+      await store.enqueueFrame(frame);
       ref
           .read(messageStoreProvider(room.roomId).notifier)
           .add(
@@ -810,11 +802,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         clientMsgId: clientMsgId,
       );
       final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
+      await store.enqueueFrame(frame);
       await ref.read(outboxDrainProvider).kick();
     } catch (e) {
       debugPrint('reaction send failed: $e');
@@ -841,11 +829,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         clientMsgId: clientMsgId,
       );
       final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
+      await store.enqueueFrame(frame);
       await ref.read(outboxDrainProvider).kick();
     } catch (e) {
       debugPrint('delete send failed: $e');
@@ -912,11 +896,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         clientMsgId: clientMsgId,
       );
       final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
+      await store.enqueueFrame(frame);
       await ref.read(outboxDrainProvider).kick();
     } catch (e) {
       debugPrint('edit send failed: $e');

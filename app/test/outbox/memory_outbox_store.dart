@@ -1,4 +1,5 @@
 import 'package:littlelove/outbox/outbox_store.dart';
+import 'package:littlelove/wire/frames.dart';
 
 /// Pure in-memory [OutboxStore] for widget / router tests. Avoids
 /// `sqfliteFfiInit`, which keeps Riverpod's FutureProvider overrides from
@@ -12,6 +13,8 @@ class MemoryOutboxStore implements OutboxStore {
     required String roomId,
     required Map<String, String> bodies,
     DateTime? createdAt,
+    SendNotify? notify,
+    String? unsends,
   }) async {
     _rows.putIfAbsent(
       clientMsgId,
@@ -22,6 +25,8 @@ class MemoryOutboxStore implements OutboxStore {
         createdAt: createdAt ?? DateTime.now().toUtc(),
         attempts: 0,
         lastError: null,
+        notify: notify,
+        unsends: unsends,
       ),
     );
   }
@@ -58,6 +63,8 @@ class MemoryOutboxStore implements OutboxStore {
       createdAt: r.createdAt,
       attempts: reset ? 0 : r.attempts + 1,
       lastError: reset ? null : error,
+      notify: r.notify,
+      unsends: r.unsends,
     );
   }
 }

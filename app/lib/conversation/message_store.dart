@@ -49,7 +49,7 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   /// read.
   String? _deletedForMeUpTo;
 
-  /// Raises `sendMarkRead`'s watermark over a message I deleted for me before
+  /// Raises the read watermark (`ReadReportNotifier`) over a message I deleted for me before
   /// the server heard it was read (say while offline). Without it the newest
   /// such message drops out of the watermark and stays unread on the server,
   /// so the badge and the partner's read heart never catch up.

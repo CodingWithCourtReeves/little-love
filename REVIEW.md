@@ -122,9 +122,11 @@ Both partners hold the room key, so either one can craft any encrypted body.
   chime and unread counting.
 - Control kinds (reaction, delete, edit) and timeline events (call logs,
   channel lines) don't bump unread, banner or chime.
-- A message the app drops or hides (unsupported kind) is still covered by the
-  read watermark (`alsoUpTo`), since the server badge counts every stored
-  message.
+- `MessageContent.notify` says what the partner's phone makes of it: counts as
+  unread, only notifies, or stays quiet. The server can't read the message, so
+  a wrong label is a wrong badge.
+- A message the app drops or hides is still covered by the read watermark
+  (`ReadReportNotifier.received`), since the server may be counting it.
 - The change is mirrored in `server/src/wire.rs` **and**
   `app/lib/wire/frames.dart`, with round-trip tests on both sides. Serde
   ignores unknown fields, so a one-sided rename silently no-ops.
@@ -133,8 +135,13 @@ Both partners hold the room key, so either one can craft any encrypted body.
 
 ### 4. Read state and replay
 
-- Every read path (live, replay on reconnect, resume, cold launch) updates
-  both the server (`MarkRead`) and the local marker, and the badge.
+- There is one unread count, the server's (`Unread` frames). Nothing else may
+  set the badge, and not before every room's count is in.
+- Every read path (live, replay on reconnect, resume, cold launch) goes through
+  `markRoomRead`. It reports the read until the server confirms it, and does
+  nothing while the app is in the background or locked.
+- On the server, counting and delivering (an `Unread` frame or a push) happen
+  under the account's lock, or an older count can land last.
 - Anything delivered "live only" has a replay/backfill path for a peer that
   was offline.
 - Debounced timers re-check their preconditions when they fire.

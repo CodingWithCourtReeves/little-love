@@ -296,6 +296,21 @@ import flutter_callkit_incoming
           }
         }
         result(nil)
+      case "clearRoom":
+        if let roomId = call.arguments as? String {
+          Self.clearNotifications(roomId: roomId)
+        }
+        result(nil)
+      case "unregister":
+        UIApplication.shared.unregisterForRemoteNotifications()
+        let center = UNUserNotificationCenter.current()
+        center.removeAllDeliveredNotifications()
+        if #available(iOS 16.0, *) {
+          center.setBadgeCount(0)
+        } else {
+          UIApplication.shared.applicationIconBadgeNumber = 0
+        }
+        result(nil)
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -450,6 +465,17 @@ import flutter_callkit_incoming
 
   @objc private func onCaptureChanged() {
     callPrivacyChannel?.invokeMethod("localRecording", arguments: UIScreen.main.isCaptured)
+  }
+
+  /// Remove the delivered notifications that came from one chat.
+  private static func clearNotifications(roomId: String) {
+    let center = UNUserNotificationCenter.current()
+    center.getDeliveredNotifications { delivered in
+      let ids = delivered.map(\.request)
+        .filter { $0.content.userInfo["room_id"] as? String == roomId }
+        .map(\.identifier)
+      if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+    }
   }
 
   private func requestPermission(_ result: @escaping FlutterResult) {

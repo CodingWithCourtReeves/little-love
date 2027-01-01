@@ -12,10 +12,14 @@ import '../conversation/staged_media_store.dart';
 import '../diagnostics/crash_reporting.dart';
 import '../inbox/active_room_provider.dart';
 import '../inbox/inbox_state.dart';
+import '../inbox/read_report.dart';
 import '../inbox/read_state_provider.dart';
+import '../inbox/server_unread.dart';
 import '../outbox/outbox_store.dart';
 import '../profile/profile_publish_cache.dart';
 import '../profile/profile_store.dart';
+import '../push/push_bootstrap.dart';
+import '../push/push_registration.dart';
 import 'providers.dart';
 
 /// Deletes the on-disk decrypted media cache. A missing folder is fine. A
@@ -38,6 +42,9 @@ final attachmentCacheWipeProvider = Provider<Future<void> Function()>(
 /// cascades to tear down the live socket and identity (both watch it).
 Future<void> signOut(WidgetRef ref) async {
   final username = ref.read(accountProvider).valueOrNull?.username;
+
+  // While the connection is still up.
+  await ref.read(pushUnregisterProvider)();
 
   // Cut off photos being sent first and wait until they have let go, so nothing
   // below races with them.
@@ -93,6 +100,12 @@ Future<void> signOut(WidgetRef ref) async {
   ref.invalidate(inboxStateProvider);
   ref.invalidate(inboxSyncedProvider);
   ref.invalidate(readStateProvider);
+  ref.invalidate(readReportProvider);
+  ref.invalidate(serverUnreadProvider);
+  ref.invalidate(freshUnreadProvider);
+  // So the next account asks for notifications and registers this phone again.
+  ref.invalidate(pushRegistrationProvider);
+  ref.invalidate(pushBootstrapProvider);
   // clear() above closed this instance to late saves; the next account needs a
   // new one.
   ref.invalidate(readStateStoreProvider);

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../app_lock/looking.dart';
 import '../attachment/attachment_descriptor.dart';
 import '../attachment/attachment_download.dart';
 import '../audio/message_feedback.dart';
@@ -15,11 +16,13 @@ import '../identity/current_identity.dart';
 import '../identity/providers.dart';
 import '../inbox/active_room_provider.dart';
 import '../inbox/inbox_state.dart';
+import '../inbox/read_report.dart';
 import '../inbox/read_state_provider.dart';
 import '../inbox/select_room.dart';
 import '../inbox/room.dart';
 import '../inbox/room_deletion_events.dart';
 import '../inbox/room_removal.dart';
+import '../inbox/server_unread.dart';
 import '../outbox/outbox_refusal.dart';
 import '../outbox/outbox_store.dart';
 import '../pairing/encryption.dart';
@@ -56,7 +59,7 @@ class RoomMessageRouter {
     unawaited(_sub?.cancel());
     _cancelMarkReadTimers();
     _subscribed.clear();
-    _droppedUpTo.clear();
+    ref.read(serverUnreadProvider.notifier).connectionChanged();
     _conn = next;
     _sub = next?.incoming.listen(_onFrame);
   }
@@ -70,10 +73,6 @@ class RoomMessageRouter {
   // MarkRead and rechecks selection when it fires (so it survives the
   // cold-launch race where messages replay just before the room auto-selects).
   final Map<String, Timer> _markReadDebounce = {};
-
-  /// Newest id per room of a partner message the store doesn't hold; folded into
-  /// the MarkRead watermark so the server's unread_count clears for it too.
-  final Map<String, String> _droppedUpTo = {};
 
   /// Rooms deleted this session. A frame for one that arrives after its
   /// `RoomDeleted` (a typing ping or receipt already in flight) is dropped,
@@ -93,6 +92,7 @@ class RoomMessageRouter {
     MemberLeftFrame(:final roomId) ||
     MessageFrame(:final roomId) ||
     ReadFrame(:final roomId) ||
+    UnreadFrame(:final roomId) ||
     TypingFrame(:final roomId) => roomId,
     _ => null,
   };
@@ -102,7 +102,7 @@ class RoomMessageRouter {
     _markReadDebounce[roomId] = Timer(const Duration(milliseconds: 400), () {
       _markReadDebounce.remove(roomId);
       if (ref.read(activeRoomProvider) == roomId) {
-        sendMarkRead(ref, roomId, alsoUpTo: _droppedUpTo[roomId]);
+        markRoomRead(ref, roomId);
       }
     });
   }
@@ -203,6 +203,17 @@ class RoomMessageRouter {
         // [ReadStateNotifier.markRead] only ever moves a marker forward. No
         // MarkRead back: this says nothing about what's on screen now.
         ref.read(readStateProvider.notifier).markRead(roomId, at: readUpTo);
+
+      case UnreadFrame(:final roomId, :final count, :final readUpTo):
+        // The count first: confirming the read uncovers it.
+        ref.read(serverUnreadProvider.notifier).set(roomId, count);
+        final report = ref.read(readReportProvider.notifier);
+        if (readUpTo != null) report.confirmed(roomId, readUpTo);
+        // Something in the open chat still counts, such as a reaction from a
+        // build that doesn't label them, which came in before this session.
+        if (count > 0 && ref.read(activeRoomProvider) == roomId) {
+          markRoomRead(ref, roomId);
+        }
 
       case TypingFrame(:final roomId, :final typing):
         // 1:1 rooms: the only other member is the partner, so a relayed Typing
@@ -357,7 +368,6 @@ class RoomMessageRouter {
     _endCallIn(roomId);
     _subscribed.remove(roomId);
     _markReadDebounce.remove(roomId)?.cancel();
-    _droppedUpTo.remove(roomId);
     for (final work in [...?_applying.remove(roomId)]) {
       try {
         await work;
@@ -562,12 +572,35 @@ class RoomMessageRouter {
     // Resume from the local high-water-mark: the server replays only the delta
     // (null on first run → a full seed).
     final hwm = await db.highWaterMark(roomId);
+    // The newest cached message may be a kind this build keeps hidden; reading
+    // the chat covers it too.
+    final report = ref.read(readReportProvider.notifier);
+    if (hwm != null) report.received(roomId, hwm);
+    // Before the server sends its count, which a read made offline overrules.
+    await report.loaded;
     if (_deletedRooms.contains(roomId)) return;
     if (!identical(socket, _conn)) return;
     socket?.send(SubscribeFrame(roomId: roomId, sinceMessageId: hwm).toJson());
   }
 
   Future<void> _ingestMessage(MessageFrame f) async {
+    // My own live self-copy says nothing about what I've read.
+    if (f.clientMsgId != null) return _ingestContent(f);
+    ref.read(readReportProvider.notifier).received(f.roomId, f.id);
+    await _ingestContent(f);
+    if (_deletedRooms.contains(f.roomId)) return;
+    // Whatever it was, a row, a reaction, an edit or a kind this build can't
+    // read: in the open chat it is read now. Otherwise the server could go on
+    // counting it, and every push after would say so.
+    if (f.replayed) {
+      // Debounced, so a full replay burst sends one MarkRead.
+      _scheduleMarkRead(f.roomId);
+    } else if (ref.read(activeRoomProvider) == f.roomId) {
+      markRoomRead(ref, f.roomId);
+    }
+  }
+
+  Future<void> _ingestContent(MessageFrame f) async {
     final inbox = ref.read(inboxStateProvider);
     Room? room;
     for (final r in inbox.rooms) {
@@ -641,6 +674,7 @@ class RoomMessageRouter {
       if (f.clientMsgId == null &&
           !f.replayed &&
           content.emoji.isNotEmpty &&
+          ref.read(lookingProvider) &&
           ref.read(activeRoomProvider) == f.roomId) {
         ref.read(messageFeedbackProvider).reactionReceived();
       }
@@ -676,7 +710,6 @@ class RoomMessageRouter {
         final outbox = await ref.read(outboxStoreProvider.future);
         await outbox.remove(f.clientMsgId!);
       }
-      _markDroppedRead(f);
       return;
     }
     // A channel update only means something in a channel. In the partner chat,
@@ -690,7 +723,6 @@ class RoomMessageRouter {
           final outbox = await ref.read(outboxStoreProvider.future);
           await outbox.remove(f.clientMsgId!);
         }
-        _markDroppedRead(f);
         return;
       }
     }
@@ -838,7 +870,11 @@ class RoomMessageRouter {
           // message landing while you're reading registers without a banner. A
           // call-log entry (emitted when a call ends) is not a message to chime
           // about — same exclusion the banner makes below.
-          if (content is! CallContent && content is! ChannelUpdateContent) {
+          // Nor is there anything to chime about while the app is in the
+          // background: the notification makes its own sound.
+          if (ref.read(lookingProvider) &&
+              content is! CallContent &&
+              content is! ChannelUpdateContent) {
             // A love tap (#76) arrives as a heartbeat instead of the light tap.
             // A quoted reply isn't one: it renders as a bubble, not the heart.
             final loveTap =
@@ -847,12 +883,6 @@ class RoomMessageRouter {
                 isLoveTap(content.text);
             ref.read(messageFeedbackProvider).received(loveTap: loveTap);
           }
-          // Flip the sender's bubble to a double heart now (not on the next
-          // reopen). Tell the server AND advance our local read marker, so
-          // leaving the room doesn't leave a phantom unread dot for a message
-          // we just watched arrive. The watermark in sendMarkRead already
-          // covers this message since it's in the store before this runs.
-          markRoomRead(ref, f.roomId, alsoUpTo: _droppedUpTo[f.roomId]);
         } else if (content is! CallContent &&
             content is! ChannelUpdateContent) {
           // A live message in a room that isn't on screen: pop an in-app banner
@@ -862,32 +892,7 @@ class RoomMessageRouter {
           // is just noise, not a message you need to go read.
           _showIncomingBanner(room, f, content);
         }
-      } else {
-        // Replayed messages (reconnect / cold launch / a push received while
-        // backgrounded) must ALSO reach the server, or read_at stays NULL and
-        // the app-icon badge — driven server-side off unread_count — climbs and
-        // never clears. In this always-auto-selected couples app there is no
-        // explicit room-open tap to cover them. Debounced so a full replay burst
-        // sends one MarkRead. No banner: a reconnect would otherwise storm them.
-        _scheduleMarkRead(f.roomId);
       }
-    }
-  }
-
-  /// A partner message the router stores nothing visible for (unknown kind, or
-  /// a channel update with no row) is still counted by the server's unread_count
-  /// and so must be marked read like a timeline row: now when it lands live in
-  /// the open room, debounced when replayed. Nothing for my own self-copy or
-  /// for a live message in a room that isn't on screen.
-  void _markDroppedRead(MessageFrame f) {
-    if (f.clientMsgId != null) return;
-    // The store never holds this id, so remember it as a read watermark floor.
-    final prev = _droppedUpTo[f.roomId];
-    if (prev == null || f.id.compareTo(prev) > 0) _droppedUpTo[f.roomId] = f.id;
-    if (f.replayed) {
-      _scheduleMarkRead(f.roomId);
-    } else if (ref.read(activeRoomProvider) == f.roomId) {
-      markRoomRead(ref, f.roomId, alsoUpTo: _droppedUpTo[f.roomId]);
     }
   }
 
@@ -958,6 +963,12 @@ final roomMessageRouterProvider = Provider<RoomMessageRouter>((ref) {
     (_, next) => router.attach(next.hasError ? null : next.valueOrNull),
     fireImmediately: true,
   );
+  // Coming back to the app, or unlocking it, with a chat open: what arrived
+  // there in the meantime is on screen now.
+  ref.listen<bool>(lookingProvider, (_, looking) {
+    final open = ref.read(activeRoomProvider);
+    if (looking && open != null) markRoomRead(ref, open);
+  });
   ref.onDispose(router.dispose);
   return router;
 });

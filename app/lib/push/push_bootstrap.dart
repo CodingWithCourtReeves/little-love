@@ -3,7 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../identity/providers.dart';
 import '../inbox/active_room_provider.dart';
 import '../inbox/inbox_state.dart';
+import '../inbox/read_report.dart';
 import '../inbox/read_state_provider.dart';
+import '../inbox/server_unread.dart';
 import 'push_registration.dart';
 
 /// One-time push wiring, run after the inbox has a partner room. Requests
@@ -36,29 +38,57 @@ final pushBootstrapProvider = Provider<void>((ref) {
     }
   }
 
+  // A tapped notification's chat that isn't in the room list yet, such as a
+  // channel made while the app was closed.
+  String? waiting;
+
   void openRoom(String roomId) {
+    waiting = null;
     final rooms = ref.read(inboxStateProvider).rooms;
     if (rooms.any((r) => r.roomId == roomId)) {
       // Hand the room to HomeScreen, which pushes its ConversationPage. The
       // page marks the room read on mount, so no separate mark-read here.
       ref.read(requestedRoomProvider.notifier).state = roomId;
+    } else {
+      waiting = roomId;
     }
   }
 
+  ref.listen(inboxStateProvider, (_, _) {
+    if (waiting case final roomId?) openRoom(roomId);
+  });
+
   // Live taps (app already running).
-  push.onTap(openRoom);
+  push.onTap((roomId) {
+    openRoom(roomId);
+    // iOS buffers every tap for a cold launch. This one is handled, so drop it
+    // or it would open again the next time this provider runs.
+    push.takePendingLaunchRoom();
+  });
   // Cold-launch tap was buffered natively — drain it once now that we're ready.
   push.takePendingLaunchRoom().then((roomId) {
     if (roomId != null) openRoom(roomId);
   });
 });
 
-/// Keeps the app-icon badge in sync with total unread. As a side-effect
-/// provider, its body runs once on first watch — reconciling a stale badge left
-/// by a background push when the app is launched from the icon rather than a
-/// notification tap — and again whenever the count changes, but NOT on every
-/// widget rebuild. Keyed by username (forwarded to [totalUnreadProvider]).
+/// Keeps the app-icon badge and Notification Center in step with what is
+/// unread. The badge is left as the last push set it until every count is in
+/// ([knownTotalUnreadProvider]), then set on each change and after each
+/// reconnect. Keyed by username (forwarded to [knownTotalUnreadProvider]).
 final badgeSyncProvider = Provider.family<void, String>((ref, selfUsername) {
-  final count = ref.watch(totalUnreadProvider(selfUsername));
-  ref.read(pushServiceProvider).setBadge(count);
+  final push = ref.read(pushServiceProvider);
+  // Read here: covers what has no count too, like "reacted to a message".
+  ref.listen(readReportProvider, (before, now) {
+    now.forEach((roomId, upTo) {
+      if (before?[roomId] != upTo) push.clearRoom(roomId);
+    });
+  });
+  // Read on another device.
+  ref.listen(serverUnreadProvider, (before, now) {
+    now.forEach((roomId, count) {
+      if (count == 0 && (before?[roomId] ?? 0) > 0) push.clearRoom(roomId);
+    });
+  });
+  final count = ref.watch(knownTotalUnreadProvider(selfUsername));
+  if (count != null) push.setBadge(count);
 });

@@ -1,5 +1,8 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:littlelove/outbox/outbox_store.dart';
+import 'package:littlelove/wire/frames.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
@@ -110,5 +113,63 @@ void main() {
     expect(row, isNotNull);
     expect(row!.roomId, 'r1');
     expect(row.bodies['k'], 'ct');
+  });
+
+  test('a send keeps its label and the message it takes back', () async {
+    final s = await freshStore();
+    await s.enqueueFrame(
+      const SendFrame(
+        roomId: 'r1',
+        bodies: {'k': 'ct'},
+        clientMsgId: 'a',
+        notify: SendNotify.silent,
+        unsends: '01JTARGET',
+      ),
+    );
+    final row = (await s.pending()).single;
+    expect(row.notify, SendNotify.silent);
+    expect(row.unsends, '01JTARGET');
+  });
+
+  test('sends queued by version 1 survive the upgrade, unlabelled', () async {
+    final dir = await Directory.systemTemp.createTemp('outbox_upgrade');
+    addTearDown(() => dir.delete(recursive: true));
+    final path = '${dir.path}/outbox.db';
+    final old = await databaseFactory.openDatabase(
+      path,
+      options: OpenDatabaseOptions(
+        version: 1,
+        onCreate: (db, _) => db.execute('''
+          CREATE TABLE outbox (
+            client_msg_id TEXT PRIMARY KEY,
+            room_id       TEXT NOT NULL,
+            bodies_json   TEXT NOT NULL,
+            created_at    INTEGER NOT NULL,
+            attempts      INTEGER NOT NULL DEFAULT 0,
+            last_error    TEXT
+          )'''),
+      ),
+    );
+    await old.insert('outbox', {
+      'client_msg_id': 'a',
+      'room_id': 'r1',
+      'bodies_json': '{"k":"ct"}',
+      'created_at': 1,
+    });
+    await old.close();
+
+    final db = await databaseFactory.openDatabase(
+      path,
+      options: OpenDatabaseOptions(
+        version: SqliteOutboxStore.schemaVersion,
+        onCreate: SqliteOutboxStore.onCreate,
+        onUpgrade: SqliteOutboxStore.onUpgrade,
+      ),
+    );
+    addTearDown(db.close);
+    final row = (await OutboxStore.test(db).pending()).single;
+    expect(row.bodies, {'k': 'ct'});
+    expect(row.notify, isNull);
+    expect(row.unsends, isNull);
   });
 }

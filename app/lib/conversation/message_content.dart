@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../attachment/attachment_descriptor.dart';
 import '../channel/channel_picture.dart';
+import '../wire/frames.dart';
 import 'link_preview.dart';
 import 'reply_ref.dart';
 
@@ -32,6 +33,24 @@ sealed class MessageContent {
   const MessageContent();
 
   String encode();
+
+  /// Whether the partner's phone counts this as an unread message, only tells
+  /// them about it, or stays quiet. Call log rows and channel changes are
+  /// timeline events, not conversation turns.
+  SendNotify get notify => switch (this) {
+    TextContent() ||
+    FileContent() ||
+    PhotosContent() ||
+    AudioContent() => SendNotify.message,
+    ReactionContent(:final emoji) =>
+      emoji.isEmpty ? SendNotify.silent : SendNotify.reaction,
+    DeleteContent() ||
+    EditContent() ||
+    CallContent() ||
+    ChannelUpdateContent() => SendNotify.silent,
+    // Never sent by this build; only ever received.
+    UnsupportedContent() => SendNotify.message,
+  };
 
   /// Decode a decrypted plaintext string. Any string that is not a valid v1
   /// envelope is treated as legacy/plain text (back-compat with pre-envelope

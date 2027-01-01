@@ -11,12 +11,7 @@ import '../wire/message.dart';
 import 'outbox_refusal.dart';
 import 'outbox_store.dart';
 
-typedef OutboxSend =
-    void Function(
-      String roomId,
-      Map<String, String> bodies,
-      String clientMsgId,
-    );
+typedef OutboxSend = void Function(SendFrame frame);
 
 /// Drains the persistent outbox over a live WS connection. Rows are removed
 /// only when their echoed [MessageFrame] arrives (handled by
@@ -71,7 +66,7 @@ class OutboxDrain {
         continue;
       }
       try {
-        send(row.roomId, row.bodies, row.clientMsgId);
+        send(row.toFrame());
         _sentThisCycle.add(row.clientMsgId);
         // In flight again, so no longer "tap to retry": the server doesn't
         // dedupe, and a tap now would deliver it twice.
@@ -120,7 +115,7 @@ final outboxDrainProvider = Provider<OutboxDrain>((ref) {
   if (store == null) {
     return OutboxDrain(
       store: _NoopOutboxStore.instance,
-      send: (_, _, _) {
+      send: (_) {
         throw StateError('outbox store not ready');
       },
       messages: messages,
@@ -129,15 +124,9 @@ final outboxDrainProvider = Provider<OutboxDrain>((ref) {
 
   final drain = OutboxDrain(
     store: store,
-    send: (roomId, bodies, clientMsgId) {
+    send: (frame) {
       if (conn == null) throw StateError('not connected');
-      conn.send(
-        SendFrame(
-          roomId: roomId,
-          bodies: bodies,
-          clientMsgId: clientMsgId,
-        ).toJson(),
-      );
+      conn.send(frame.toJson());
     },
     messages: messages,
   );
@@ -163,6 +152,8 @@ class _NoopOutboxStore implements OutboxStore {
     required String roomId,
     required Map<String, String> bodies,
     DateTime? createdAt,
+    SendNotify? notify,
+    String? unsends,
   }) async {}
 
   @override

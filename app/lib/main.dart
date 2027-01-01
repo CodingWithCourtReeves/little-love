@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'app_lock/app_lock_gate.dart';
+import 'app_lock/looking.dart';
 import 'app_lock/app_lock_settings.dart';
 import 'calling/call_bootstrap.dart';
 import 'calling/call_screen.dart';
@@ -78,8 +79,12 @@ class LittleLoveApp extends ConsumerWidget {
       builder: (context, child) => Stack(
         fit: StackFit.expand,
         children: [
-          AppLockGate(
-            child: IncomingBannerHost(child: child ?? const SizedBox.shrink()),
+          LookingObserver(
+            child: AppLockGate(
+              child: IncomingBannerHost(
+                child: child ?? const SizedBox.shrink(),
+              ),
+            ),
           ),
           const CallOverlay(),
         ],

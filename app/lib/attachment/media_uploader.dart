@@ -404,12 +404,7 @@ class MediaUploader {
     // Deleted just now. [cancel] may have known the files only by the names
     // they had before they were uploaded.
     if (!await db.updateUpload(upload)) return _deleteFiles(upload.items);
-    await outbox.enqueue(
-      clientMsgId: upload.clientMsgId,
-      roomId: upload.roomId,
-      bodies: frame.bodies,
-      createdAt: upload.createdAt,
-    );
+    await outbox.enqueueFrame(frame, createdAt: upload.createdAt);
     // Removed by someone else in the meantime: it was cancelled just now.
     if (!await db.removeUpload(upload.clientMsgId)) {
       await outbox.remove(upload.clientMsgId);

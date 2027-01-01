@@ -42,6 +42,17 @@ class PushService {
   Future<void> setBadge(int count) =>
       _channel.invokeMethod<void>('setBadge', count);
 
+  /// Take [roomId]'s notifications out of Notification Center: the chat has been
+  /// read.
+  Future<void> clearRoom(String roomId) =>
+      _channel.invokeMethod<void>('clearRoom', roomId);
+
+  /// Stop this phone receiving message notifications, and clear the badge and
+  /// the ones already delivered. Works offline: iOS drops the token, and the
+  /// server forgets it the next time Apple refuses it. [requestPermission]
+  /// registers again.
+  Future<void> unregister() => _channel.invokeMethod<void>('unregister');
+
   /// The APNs environment (`sandbox`/`production`) for this build, resolved
   /// natively from the embedded profile. Used to register the VoIP token.
   Future<String> apnsEnvironment() async =>

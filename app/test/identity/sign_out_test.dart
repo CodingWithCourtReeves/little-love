@@ -23,6 +23,9 @@ import 'package:littlelove/identity/providers.dart';
 import 'package:littlelove/identity/sign_out.dart';
 import 'package:littlelove/inbox/read_state_store.dart';
 import 'package:littlelove/outbox/outbox_store.dart';
+import 'package:littlelove/push/push_bootstrap.dart';
+import 'package:littlelove/push/push_registration.dart';
+import 'package:littlelove/wire/frames.dart';
 import 'package:littlelove/pairing/deep_link.dart';
 import 'package:littlelove/wire/message.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -64,6 +67,8 @@ class _GatedOutbox implements OutboxStore {
     required String roomId,
     required Map<String, String> bodies,
     DateTime? createdAt,
+    SendNotify? notify,
+    String? unsends,
   }) async {}
 
   @override
@@ -88,6 +93,13 @@ class _GatedOutbox implements OutboxStore {
 /// or a new account on this device could read the previous user's decrypted
 /// messages.
 class _FakeMessageDb implements MessageDb {
+  @override
+  Future<Map<String, String>> pendingReads() async => const {};
+  @override
+  Future<void> savePendingRead(String roomId, String upTo) async {}
+  @override
+  Future<void> removePendingRead(String roomId, String upTo) async {}
+
   @override
   Future<List<MediaUpload>> uploads() async => const [];
   @override
@@ -191,10 +203,12 @@ void main() {
     MessageDb messageDb, {
     bool realMediaWipe = false,
     bool rebuildReadStateStore = false,
+    void Function()? onUnregister,
   }) => [
     // Real file I/O never completes in the testWidgets fake-async zone.
     if (!realMediaWipe)
       attachmentCacheWipeProvider.overrideWithValue(() async {}),
+    pushUnregisterProvider.overrideWithValue(() async => onUnregister?.call()),
     keystoreProvider.overrideWithValue(InMemoryKeystore()),
     accountLocalStoreProvider.overrideWithValue(_NoopAccountStore()),
     if (rebuildReadStateStore)
@@ -241,6 +255,28 @@ void main() {
     await t.pumpAndSettle();
 
     expect(messageDb.cleared, isTrue);
+  });
+
+  testWidgets('signOut stops notifications before the account goes, and the '
+      'next account asks for them again', (t) async {
+    final outbox = _GatedOutbox(Future<void>.value());
+    bool? wipedFirst;
+    var bootstraps = 0;
+    final ref = await _mountRef(t, [
+      ...baseOverrides(
+        outbox,
+        _FakeMessageDb(),
+        onUnregister: () => wipedFirst = outbox.cleared,
+      ),
+      pushBootstrapProvider.overrideWith((_) => bootstraps++),
+    ]);
+    ref.read(pushBootstrapProvider);
+
+    await signOut(ref);
+    await t.pumpAndSettle();
+    expect(wipedFirst, isFalse);
+    ref.read(pushBootstrapProvider);
+    expect(bootstraps, 2);
   });
 
   testWidgets('signOut gives the next account a fresh read-state store', (

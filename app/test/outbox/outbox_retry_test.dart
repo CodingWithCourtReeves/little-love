@@ -44,7 +44,7 @@ void main() {
     final sent = <String>[];
     final drain = OutboxDrain(
       store: store,
-      send: (_, _, id) => sent.add(id),
+      send: (frame) => sent.add(frame.clientMsgId),
       messages: (roomId) => c.read(messageStoreProvider(roomId).notifier),
     );
 
@@ -68,7 +68,7 @@ void main() {
     final (c, _) = await setUpRow(store);
     final drain = OutboxDrain(
       store: store,
-      send: (_, _, _) {},
+      send: (_) {},
       messages: (roomId) => c.read(messageStoreProvider(roomId).notifier),
     );
 
@@ -92,7 +92,7 @@ void main() {
     c.read(messageStoreProvider('r1').notifier).add(_failed());
     final drain = OutboxDrain(
       store: store,
-      send: (_, _, _) {},
+      send: (_) {},
       messages: (roomId) => c.read(messageStoreProvider(roomId).notifier),
     );
 

@@ -6,6 +6,8 @@ import '../conversation/message_store.dart';
 import '../diagnostics/crash_reporting.dart';
 import '../identity/providers.dart';
 import 'inbox_state.dart';
+import 'read_report.dart';
+import 'server_unread.dart';
 
 /// In-memory + persisted map of roomId → last-read message timestamp.
 /// Hydrated from [ReadStateStore] on first build; every [markRead] writes
@@ -121,7 +123,11 @@ final anyUnreadProvider = Provider.family<bool, String>((ref, excludeRoomId) {
   return false;
 });
 
-/// Unread incoming messages in one room: my partner's messages newer than the
+/// Unread incoming messages in one room: the server's count
+/// ([serverUnreadProvider]), the same one a push puts on the badge, or 0 once
+/// the room has been read but the server hasn't confirmed it yet
+/// ([readReportProvider]). Until the
+/// server has sent one, counted here: my partner's messages newer than the
 /// room's last-read marker (all of them when there is no marker yet). Call-log
 /// rows don't count: like reactions and edits they aren't conversation turns
 /// (REVIEW.md, "Non-timeline kinds ... don't bump unread"). The app-icon
@@ -132,6 +138,15 @@ final anyUnreadProvider = Provider.family<bool, String>((ref, excludeRoomId) {
 /// room.
 final roomUnreadCountProvider =
     Provider.family<int, ({String me, String roomId})>((ref, key) {
+      final counted = ref.watch(
+        serverUnreadProvider.select((counts) => counts[key.roomId]),
+      );
+      if (counted != null) {
+        final readWaiting = ref.watch(
+          readReportProvider.select((reads) => reads.containsKey(key.roomId)),
+        );
+        return readWaiting ? 0 : counted;
+      }
       final marker = ref.watch(
         readStateProvider.select((markers) => markers[key.roomId]),
       );
@@ -154,6 +169,22 @@ final totalUnreadProvider = Provider.family<int, String>((ref, selfUsername) {
     );
   }
   return total;
+});
+
+/// [totalUnreadProvider] once it can be trusted, null until then: the room list
+/// is in and the server has sent every room's count on this connection. The app-icon badge waits
+/// for this. Launching used to set it to 0 before the chats had loaded, which
+/// also emptied Notification Center.
+final knownTotalUnreadProvider = Provider.family<int?, String>((
+  ref,
+  selfUsername,
+) {
+  if (!ref.watch(inboxSyncedProvider)) return null;
+  final fresh = ref.watch(freshUnreadProvider);
+  for (final r in ref.watch(inboxStateProvider).rooms) {
+    if (!fresh.contains(r.roomId)) return null;
+  }
+  return ref.watch(totalUnreadProvider(selfUsername));
 });
 
 /// Count of unread incoming messages in rooms *other than [roomId]*. Drives the

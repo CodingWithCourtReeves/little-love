@@ -26,7 +26,7 @@ import 'message_search.dart';
 /// SQLCipher-backed production impl, and a `.test` factory that wraps a plain
 /// ffi [Database] so unit tests skip the native crypto layer.
 abstract class MessageDb {
-  static const schemaVersion = 9;
+  static const schemaVersion = 10;
 
   /// SQLCipher-backed impl living at `<app-support>/messages.db`.
   static Future<MessageDb> open() async {
@@ -95,6 +95,7 @@ abstract class MessageDb {
     await _createDrafts(db);
     await _createDeletedForMe(db);
     await _createMediaUploads(db);
+    await _createPendingReads(db);
   }
 
   static Future<void> onUpgrade(Database db, int oldV, int newV) async {
@@ -178,6 +179,19 @@ abstract class MessageDb {
       }
       await _createMediaUploads(db);
     }
+    if (oldV < 10) await _createPendingReads(db);
+  }
+
+  /// Reads the server hasn't confirmed yet ([ReadReportNotifier]).
+  ///
+  /// `IF NOT EXISTS` for the same downgrade reason as [_createDrafts].
+  static Future<void> _createPendingReads(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS pending_reads (
+        room_id TEXT PRIMARY KEY,
+        up_to   TEXT NOT NULL
+      )
+    ''');
   }
 
   /// Photos still uploading ([MediaUpload]). [body] is the message they will
@@ -347,6 +361,17 @@ abstract class MessageDb {
 
   /// Mark the given ids' send status as read (double-heart).
   Future<void> markRead(List<String> ids);
+
+  /// Room id → the newest message id read there, for every read the server
+  /// hasn't confirmed.
+  Future<Map<String, String>> pendingReads();
+
+  /// Save that [roomId] is read up to [upTo] until [removePendingRead]. Never
+  /// moves a saved read back.
+  Future<void> savePendingRead(String roomId, String upTo);
+
+  /// The server knows [roomId] is read up to [upTo]. A newer saved read stays.
+  Future<void> removePendingRead(String roomId, String upTo);
 
   /// Max stored server id for [roomId] (delta-sync anchor), or null if empty.
   Future<String?> highWaterMark(String roomId);
@@ -597,6 +622,11 @@ class SqliteMessageDb implements MessageDb {
       await txn.delete('room_sync', where: 'room_id = ?', whereArgs: [roomId]);
       await txn.delete('drafts', where: 'room_id = ?', whereArgs: [roomId]);
       await txn.delete(
+        'pending_reads',
+        where: 'room_id = ?',
+        whereArgs: [roomId],
+      );
+      await txn.delete(
         'media_uploads',
         where: 'room_id = ?',
         whereArgs: [roomId],
@@ -731,6 +761,27 @@ class SqliteMessageDb implements MessageDb {
       ids,
     );
   }
+
+  @override
+  Future<Map<String, String>> pendingReads() async => {
+    for (final r in await _db.query('pending_reads'))
+      r['room_id'] as String: r['up_to'] as String,
+  };
+
+  @override
+  Future<void> savePendingRead(String roomId, String upTo) => _db.rawInsert(
+    'INSERT INTO pending_reads(room_id, up_to) VALUES(?, ?) '
+    'ON CONFLICT(room_id) DO UPDATE SET up_to = excluded.up_to '
+    'WHERE excluded.up_to > pending_reads.up_to',
+    [roomId, upTo],
+  );
+
+  @override
+  Future<void> removePendingRead(String roomId, String upTo) => _db.delete(
+    'pending_reads',
+    where: 'room_id = ? AND up_to <= ?',
+    whereArgs: [roomId, upTo],
+  );
 
   @override
   Future<String?> highWaterMark(String roomId) async {
@@ -881,6 +932,7 @@ class SqliteMessageDb implements MessageDb {
     await _db.delete('drafts');
     await _db.delete('deleted_for_me');
     await _db.delete('media_uploads');
+    await _db.delete('pending_reads');
   }
 
   @override
