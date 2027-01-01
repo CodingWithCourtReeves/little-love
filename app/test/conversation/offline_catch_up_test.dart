@@ -70,6 +70,22 @@ class _ShakyDb extends SqliteMessageDb {
   final failing = <String>{};
   final held = <String, Completer<void>>{};
   final saves = <String>[];
+  final heldMarks = <String, Completer<void>>{};
+  final marking = <String>[];
+  bool uploadsFail = false;
+
+  @override
+  Future<void> advanceHighWaterMark(String roomId, String id) async {
+    marking.add(id);
+    await heldMarks[id]?.future;
+    return super.advanceHighWaterMark(roomId, id);
+  }
+
+  @override
+  Future<bool> removeUpload(String clientMsgId) async {
+    if (uploadsFail) throw StateError('disk full');
+    return super.removeUpload(clientMsgId);
+  }
 
   @override
   Future<void> upsert(Msg msg, {required String roomId}) async {
@@ -522,6 +538,29 @@ void main() {
       await settle();
     });
 
+    test('nor if its leftover upload cannot be removed', () async {
+      final (_, conn) = await caughtUp();
+      await outbox.enqueue(
+        clientMsgId: 'c1',
+        roomId: _room,
+        bodies: const {'court': 'x'},
+      );
+      db.uploadsFail = true;
+      conn.emit(
+        await frame(
+          '01Z',
+          const TextContent('hi'),
+          replayed: false,
+          from: 'court',
+          clientMsgId: 'c1',
+        ),
+      );
+      await settle();
+      expect(await outbox.pending(), isEmpty);
+      expect(failures, isNotEmpty);
+      failures.clear();
+    });
+
     test('a message not on screen yet is not reported read', () async {
       final (c, conn) = await caughtUp();
       c.read(activeRoomProvider.notifier).state = _room;
@@ -604,20 +643,37 @@ void main() {
       await fetchAll(c);
     });
 
+    RoomsFrame withoutTheRoom() => RoomsFrame(
+      rooms: [
+        RoomDetail(
+          roomId: 'other',
+          name: '',
+          members: rooms().rooms.single.members,
+          createdAt: DateTime.utc(2026, 6, 10),
+        ),
+      ],
+    );
+
+    test('the room was missing from the list while a message was being '
+        'saved', () async {
+      final (c, conn) = await caughtUp();
+      final gate = db.heldMarks['01C'] = Completer<void>();
+      conn.emit(await frame('01C', const TextContent('c')));
+      while (!db.marking.contains('01C')) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+      conn.emit(withoutTheRoom());
+      // Proving absence: a bounded wait for a wipe that should not come yet.
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      gate.complete();
+      await settle();
+      expect(await savedIds(), isEmpty);
+      await fetchAll(c);
+    });
+
     test('the room was missing from the list once', () async {
       final (c, conn) = await caughtUp();
-      conn.emit(
-        RoomsFrame(
-          rooms: [
-            RoomDetail(
-              roomId: 'other',
-              name: '',
-              members: rooms().rooms.single.members,
-              createdAt: DateTime.utc(2026, 6, 10),
-            ),
-          ],
-        ),
-      );
+      conn.emit(withoutTheRoom());
       await settle();
       expect(await savedIds(), isEmpty);
       await fetchAll(c);

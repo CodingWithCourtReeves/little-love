@@ -509,8 +509,11 @@ class RoomMessageRouter {
       };
       for (final id in local) {
         if (known.contains(id)) continue;
-        _forgetCatchUp(id);
-        await purgeRoomLocally(ref, id);
+        // In turn: a message still being saved would bring its mark back.
+        await _inTurn(id, () async {
+          _forgetCatchUp(id);
+          await purgeRoomLocally(ref, id);
+        });
       }
     } catch (e, st) {
       reportFault(e, st, context: 'room_sweep');
@@ -736,11 +739,14 @@ class RoomMessageRouter {
   /// bubble stays as it is until its turn, which gives it its server id:
   /// "sent" offers Unsend and Edit, and those have to name it.
   Future<void> _confirmSent(String clientMsgId) async {
-    // First: an upload left behind, with no outbox row, would be queued again.
-    final db = await ref.read(messageDbProvider.future);
-    await db.removeUpload(clientMsgId);
-    final outbox = await ref.read(outboxStoreProvider.future);
-    await outbox.remove(clientMsgId);
+    try {
+      // First: an upload left behind, with no outbox row, would be queued again.
+      final db = await ref.read(messageDbProvider.future);
+      await db.removeUpload(clientMsgId);
+    } finally {
+      final outbox = await ref.read(outboxStoreProvider.future);
+      await outbox.remove(clientMsgId);
+    }
   }
 
   /// Everything saved here of [roomId] is about to be wiped, so none of it
