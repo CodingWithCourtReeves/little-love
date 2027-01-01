@@ -15,6 +15,7 @@ import 'package:littlelove/conversation/composer_draft.dart';
 import 'package:littlelove/conversation/draft_preview_state.dart';
 import 'package:littlelove/conversation/room_hydration_state.dart';
 import 'package:littlelove/conversation/room_message_router.dart';
+import 'package:littlelove/attachment/attachment_download.dart';
 import 'package:littlelove/attachment/media_uploader.dart';
 import 'package:littlelove/profile/profile_publish_cache.dart';
 import 'package:littlelove/conversation/message_db.dart';
@@ -617,6 +618,63 @@ void main() {
       ),
     );
     expect(log, ['connect', 'stop', 'wipe', 'start', 'connect']);
+  });
+
+  testWidgets('leaving the screen in the middle of a sign-out does not stop '
+      'it', (t) async {
+    final gate = Completer<void>();
+    final messageDb = _FakeMessageDb();
+    final keystore = InMemoryKeystore();
+    await keystore.write('llove.master.court', 'secret');
+    final overrides = [
+      ...baseOverrides(_GatedOutbox(gate.future), messageDb),
+      keystoreProvider.overrideWithValue(keystore),
+      accountProvider.overrideWith(
+        (_) async => LocalAccount(
+          username: 'court',
+          ed25519PubBase64: '',
+          x25519PubBase64: '',
+          createdAt: DateTime.utc(2026),
+        ),
+      ),
+    ];
+    final ref = await _mountRef(t, overrides);
+    await ref.read(accountProvider.future);
+
+    final out = signOut(ref);
+    await t.pump();
+    // Swiped back: the screen that asked is gone, the app isn't.
+    await t.pumpWidget(
+      ProviderScope(overrides: overrides, child: const SizedBox()),
+    );
+    gate.complete();
+    await out;
+    await t.pumpAndSettle();
+
+    expect(messageDb.cleared, isTrue);
+    expect(await keystore.read('llove.master.court'), isNull);
+  });
+
+  testWidgets('the next account gets an outbox that still takes sends, and '
+      'can download photos', (t) async {
+    var opened = 0;
+    final ref = await _mountRef(t, [
+      ...baseOverrides(_GatedOutbox(Future<void>.value()), _FakeMessageDb()),
+      outboxStoreProvider.overrideWith((_) async {
+        opened++;
+        return _GatedOutbox(Future<void>.value());
+      }),
+      attachmentCacheWipeProvider.overrideWithValue(() async {
+        // The real one, minus the disk: fake-async never finishes file I/O.
+        unawaited(wipeAttachmentsCache().catchError((_) {}));
+      }),
+    ]);
+    await signOut(ref);
+    await t.pumpAndSettle();
+
+    await ref.read(outboxStoreProvider.future);
+    expect(opened, 2, reason: 'clearing closed the first one for good');
+    expect(attachmentDownloadsAllowed, isTrue);
   });
 
   testWidgets('a profile photo that finishes uploading during sign-out is '

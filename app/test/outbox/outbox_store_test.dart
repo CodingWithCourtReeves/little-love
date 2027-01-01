@@ -67,6 +67,15 @@ void main() {
     expect(await s.pending(), isEmpty);
   });
 
+  test('a send that is queued after the sign-out wipe is dropped', () async {
+    final s = await freshStore();
+    final wipe = s.clear();
+    await s.enqueue(clientMsgId: 'a', roomId: 'r1', bodies: {'k': 'ct-a'});
+    await wipe;
+    await s.enqueue(clientMsgId: 'b', roomId: 'r1', bodies: {'k': 'ct-b'});
+    expect(await s.pending(), isEmpty);
+  });
+
   test('markAttempt bumps attempts and stores last_error', () async {
     final s = await freshStore();
     await s.enqueue(

@@ -39,6 +39,7 @@ import 'package:littlelove/profile/profile_envelope.dart';
 import 'package:littlelove/profile/profile_service.dart';
 import 'package:littlelove/profile/profile_store.dart';
 import 'package:littlelove/pairing/encryption.dart';
+import 'package:littlelove/push/push_registration.dart';
 import 'package:littlelove/wire/frames.dart';
 import 'package:littlelove/wire/live_connection.dart';
 import 'package:littlelove/wire/message.dart';
@@ -3609,6 +3610,27 @@ void main() {
       await pumpEventQueue();
       expect(await db.messagesFor('room1'), isEmpty);
 
+      final next = _FakeConn();
+      router.attach(next);
+      next.emit(await message('m2'));
+      await dbSettledAt(db, 'room1', 'm2');
+      expect((await db.messagesFor('room1')).single.id, 'm2');
+    });
+
+    test('a router made in the middle of a sign-out saves nothing until the '
+        'sign-out is over', () async {
+      final conn = _FakeConn();
+      final db = await _ffiMessageDb();
+      final c = await _container(conn: conn, me: me, messageDb: db);
+      pair(c);
+      c.read(signingOutProvider.notifier).state = true;
+      final router = c.read(roomMessageRouterProvider);
+      conn.emit(await message('m1'));
+      await pumpEventQueue();
+      expect(await db.messagesFor('room1'), isEmpty);
+
+      c.read(signingOutProvider.notifier).state = false;
+      await pumpEventQueue();
       final next = _FakeConn();
       router.attach(next);
       next.emit(await message('m2'));

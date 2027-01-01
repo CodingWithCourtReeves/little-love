@@ -29,6 +29,7 @@ import '../pairing/encryption.dart';
 import '../profile/profile_publish_cache.dart';
 import '../profile/profile_service.dart';
 import '../profile/profile_store.dart';
+import '../push/push_registration.dart';
 import '../wire/frames.dart';
 import '../wire/live_connection.dart';
 import '../wire/message.dart';
@@ -1031,6 +1032,11 @@ final roomMessageRouterProvider = Provider<RoomMessageRouter>((ref) {
   // connection), which left the home screen blank until a reconnect. With no
   // frames drawn, as behind the Face ID prompt, the gap lasted until it closed.
   final router = RoomMessageRouter(ref: ref);
+  // First, so a router made in the middle of a sign-out (the app was offline
+  // until then) never follows the old account's connection.
+  ref.listen<bool>(signingOutProvider, (_, signingOut) {
+    signingOut ? unawaited(router.stop()) : router.start();
+  }, fireImmediately: true);
   ref.listen<AsyncValue<LiveConnection>>(
     liveConnectionProvider,
     // An error (signed out) can still carry the old, dead connection.

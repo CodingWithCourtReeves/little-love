@@ -140,7 +140,8 @@ also needs a device install via `scripts/ios-deploy.sh` (see `CLAUDE.md`,
   `await` (a decrypt, a download, an upload) can land **after** the wipe. It is
   stopped and waited for first (`RoomMessageRouter.stop`,
   `MediaUploader.stop`), or its store drops late writes
-  (`wipeAttachmentsCache`, `ReadStateStore.clear`).
+  (`OutboxStore.clear`, `wipeAttachmentsCache`, `ReadStateStore.clear`).
+  Whatever is closed this way is opened again on every way out of `signOut`.
 - Measure how long something took, or how long the app was away, with
   `steadyNow()` when it guards something. Anyone can set `DateTime.now()`.
 - The router applies each frame to the in-memory `MessageStore` and to

@@ -7,6 +7,7 @@ import 'package:littlelove/app_lock/app_lock_controller.dart';
 import 'package:littlelove/app_lock/app_lock_gate.dart';
 import 'package:littlelove/app_lock/app_lock_settings.dart';
 import 'package:littlelove/app_lock/device_auth.dart';
+import 'package:littlelove/app_lock/steady_clock.dart';
 import 'package:littlelove/identity/account_local.dart';
 import 'package:littlelove/identity/providers.dart';
 import 'package:littlelove/theme/app_palette.dart';
@@ -170,6 +171,12 @@ void main() {
     await _leaveAndReturn(t, h, const Duration(minutes: 1));
     expect(h.status, AppLockStatus.locked);
     expect(h.auth.prompts, before + 1);
+  });
+
+  test('time away is measured with the clock nobody can set', () {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    expect(container.read(appLockClockProvider), steadyNow);
   });
 
   testWidgets('a clock that went backwards while away locks', (t) async {

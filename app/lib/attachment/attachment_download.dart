@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -52,12 +53,19 @@ Future<Directory> attachmentsCacheDir() async => Directory(
 /// wipe belongs to the account that signed out, and isn't saved.
 int _wipes = 0;
 
+/// False from a wipe until [allowAttachmentDownloads]: the connection outlives
+/// the wipe, so a download could otherwise start after it.
+@visibleForTesting
+bool attachmentDownloadsAllowed = true;
+
 /// Downloads being written to disk right now.
 final _saving = <Future<void>>{};
 
 /// Delete the whole cache (sign-out). A download still on its way fails instead
-/// of saving its file afterwards, where the next account would find it.
+/// of saving its file afterwards, where the next account would find it, and no
+/// new one starts until [allowAttachmentDownloads].
 Future<void> wipeAttachmentsCache() async {
+  attachmentDownloadsAllowed = false;
   _wipes++;
   // One that is already writing could put its file back, or make the delete
   // fail halfway.
@@ -65,6 +73,10 @@ Future<void> wipeAttachmentsCache() async {
   final dir = await attachmentsCacheDir();
   if (await dir.exists()) await dir.delete(recursive: true);
 }
+
+/// Let downloads run again once the sign-out is over, for the next account (or
+/// this one, if it failed).
+void allowAttachmentDownloads() => attachmentDownloadsAllowed = true;
 
 /// Write [bytes] to [file] in one step: temp then rename, so a crash mid-write
 /// can't leave a truncated file masquerading as a complete cache hit.
@@ -157,6 +169,7 @@ Future<File> _fetch(
   Duration timeout,
   Duration stall,
 ) async {
+  if (!attachmentDownloadsAllowed) throw http.ClientException('signing out');
   final wipes = _wipes;
   final cached = await cachedMediaFile(descriptor);
   if (await cached.exists()) return cached;

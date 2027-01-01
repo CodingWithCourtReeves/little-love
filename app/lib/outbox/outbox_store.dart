@@ -91,7 +91,9 @@ abstract class OutboxStore {
   });
 
   /// Delete every queued row (used on sign-out so a new account on this device
-  /// never re-sends the previous user's pending messages).
+  /// never re-sends the previous user's pending messages). Closes this instance
+  /// for good: a send still being prepared is dropped. Sign-out invalidates the
+  /// provider so the next account gets a new one.
   Future<void> clear();
 }
 
@@ -112,6 +114,9 @@ class SqliteOutboxStore implements OutboxStore {
   SqliteOutboxStore._(this._db);
 
   factory SqliteOutboxStore.test(Database db) => SqliteOutboxStore._(db);
+
+  /// Set by [clear]; anything queued after that is dropped.
+  bool _closed = false;
 
   static Future<SqliteOutboxStore> open() async {
     final dir = await getApplicationSupportDirectory();
@@ -173,6 +178,7 @@ class SqliteOutboxStore implements OutboxStore {
     SendNotify? notify,
     String? unsends,
   }) async {
+    if (_closed) return;
     final ts = (createdAt ?? DateTime.now().toUtc()).millisecondsSinceEpoch;
     await _db.insert('outbox', {
       'client_msg_id': clientMsgId,
@@ -238,6 +244,7 @@ class SqliteOutboxStore implements OutboxStore {
 
   @override
   Future<void> clear() async {
+    _closed = true;
     await _db.delete('outbox');
   }
 
