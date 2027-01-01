@@ -37,7 +37,6 @@ source "$SCRIPT_DIR/dev-lib.sh"
 RUN_DIR="$ROOT_DIR/.dev"
 mkdir -p "$RUN_DIR"
 SERVER_LOG="$RUN_DIR/sim-server.log"
-BOOTED_FILE="$RUN_DIR/booted-sims" # dev-down.sh reads it too
 FIXTURE="$ROOT_DIR/scripts/dev-couple.json"
 
 COURT_SIM="${COURT_SIM:-iPhone 17}"
@@ -49,15 +48,12 @@ DATABASE_URL="${DATABASE_URL%/*}/littlelove_sim"
 export MINIO_PORT=$((API_PORT - 7707 + 9100))
 export MINIO_CONSOLE_PORT=$((API_PORT - 7707 + 9200))
 
-# With the tunnels up, this checkout's api server is the phones' server.
-serving_phones() { [[ -n "$(own_processes "$ROOT_DIR" tunnels)" ]]; }
-
 ONLY=""
 case "${1:-}" in
   "") ;;
   down)
     stop_own_simulators "$ROOT_DIR"
-    if serving_phones; then
+    if serving_phones "$ROOT_DIR"; then
       echo "▶ stopped the simulators this script booted; left the api, which is serving the phones"
       exit 0
     fi
@@ -122,11 +118,12 @@ if ! docker_answers; then
   exit 1
 fi
 
-if serving_phones; then
+if serving_phones "$ROOT_DIR"; then
   echo "✗ This checkout is serving the phones. Run this from another worktree, or stop that" >&2
   echo "  first with ./scripts/dev-phones.sh down, if nobody is using it." >&2
   exit 1
 fi
+forget_off_simulators "$ROOT_DIR"
 for side in court kaitlyn; do
   if [[ -n "$ONLY" && "$ONLY" != "$side" ]]; then continue; fi
   udid="$COURT_UDID"
@@ -139,8 +136,10 @@ for side in court kaitlyn; do
   fi
 done
 
-# An api left running by a prior run holds API_PORT.
+# An api left running by a prior run holds API_PORT, and so does dev-up.sh's api container. That
+# one uses another database, so the app would find nobody there.
 stop_own_processes "$ROOT_DIR" api
+docker compose --progress quiet -f docker-compose.yml -f docker-compose.minio.yml stop api
 
 echo "▶ 1/5 postgres + minio (docker)…"
 docker compose -f docker-compose.yml -f docker-compose.minio.yml up -d postgres minio minio-init >/dev/null
@@ -161,14 +160,17 @@ R2_ACCOUNT_ID=local R2_BUCKET=littlelove-media \
 R2_ACCESS_KEY_ID=littlelove R2_SECRET_ACCESS_KEY=devsecret123 \
 R2_ENDPOINT="http://127.0.0.1:${MINIO_PORT}" \
   nohup cargo run -p littlelove-api > "$SERVER_LOG" 2>&1 &
+SERVER_PID=$!
 
 echo -n "   waiting for api health"
 for _ in $(seq 1 90); do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
   if curl -s -o /dev/null -w '%{http_code}' "$SERVER_URL/health" 2>/dev/null | grep -q 200; then break; fi
   echo -n "."; sleep 1
 done
 echo
-if ! curl -s -o /dev/null -w '%{http_code}' "$SERVER_URL/health" 2>/dev/null | grep -q 200; then
+# A health check can be answered by something else on the port, so look at ours too.
+if ! kill -0 "$SERVER_PID" 2>/dev/null || ! curl -s -o /dev/null -w '%{http_code}' "$SERVER_URL/health" 2>/dev/null | grep -q 200; then
   echo "✗ api did not become healthy. Log tail:" >&2; tail -30 "$SERVER_LOG" >&2; stop_own_processes "$ROOT_DIR" api; exit 1
 fi
 
@@ -187,7 +189,7 @@ boot() { # $1 = udid  $2 = display name
   if booted "$1"; then return; fi
   wait_for_room "boot $2"
   # Before the boot, so a run that is killed halfway still gets it shut down.
-  echo "$1" >> "$BOOTED_FILE"
+  claim_simulator "$ROOT_DIR" "$1"
   # A second simulator sometimes refuses its first boot with "Invalid argument", then boots
   # fine. And bootstatus can hang on one that did boot, hence the limits.
   for _ in 1 2 3; do

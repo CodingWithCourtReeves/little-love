@@ -77,24 +77,82 @@ stop_own_processes() {
   return 1
 }
 
+# The ngrok tunnels to the phones that checkout $1 didn't start, as "<pid> <folder>".
+other_tunnels() {
+  local own pid dir
+  own="$(own_processes "$1" tunnels)" || return 1
+  while read -r pid dir; do
+    if [[ $'\n'"$own"$'\n' != *$'\n'"$pid"$'\n'* ]]; then echo "$pid $dir"; fi
+  done < <(dev_processes tunnels)
+}
+
+# Whether the phones are using checkout $1's api server: it has the tunnels, or its server is the
+# one on 7707 that another checkout's tunnels point to.
+serving_phones() {
+  local own pid
+  if [[ -n "$(own_processes "$1" tunnels)" ]]; then return 0; fi
+  if [[ -z "$(dev_processes tunnels)" ]]; then return 1; fi
+  own="$(own_processes "$1" api)"
+  for pid in $(lsof -nP -iTCP:7707 -sTCP:LISTEN -t 2>/dev/null); do
+    if [[ $'\n'"$own"$'\n' == *$'\n'"$pid"$'\n'* ]]; then return 0; fi
+  done
+  return 1
+}
+
+# The simulators that are on. Fails when simctl does, or hangs, which says nothing about them.
+simulators_on() { with_limit 60 xcrun simctl list devices booted </dev/null; }
+
 # Whether simulator $1 is on.
-booted() { [[ "$(with_limit 60 xcrun simctl list devices booted)" == *"$1"* ]]; }
+booted() {
+  local on
+  on="$(simulators_on)" || return 1
+  [[ "$on" == *"$1"* ]]
+}
 
 # Shuts down the simulators sim-couple.sh booted from checkout $1. One that was already on when
-# the script ran is not in the list, so it stays on. Fails if one wouldn't shut down, and keeps
-# it in the list for the next try.
+# the script ran is not in the list, so it stays on. Fails if one may still be on, and keeps it
+# in the list for the next try.
 stop_own_simulators() {
-  local list="$1/.dev/booted-sims" udid left=""
+  local list="$1/.dev/booted-sims" udid on left=""
   if [[ ! -f "$list" ]]; then return 0; fi
   while read -r udid; do
     if [[ -z "$udid" ]]; then continue; fi
     with_limit 60 xcrun simctl shutdown "$udid" 2>/dev/null </dev/null || true
-    if booted "$udid" </dev/null; then left+="$udid"$'\n'; fi
+    if ! on="$(simulators_on)" || [[ "$on" == *"$udid"* ]]; then left+="$udid"$'\n'; fi
   done < "$list"
   if [[ -z "$left" ]]; then rm -f "$list"; return 0; fi
   printf '%s' "$left" > "$list"
-  echo "Still on after being asked to shut down: ${left//$'\n'/ }" >&2
+  echo "Simulators that may still be on after being asked to shut down: ${left//$'\n'/ }" >&2
   return 1
+}
+
+# Every checkout of this repo, as seen from $1.
+checkouts() { git -C "$1" worktree list --porcelain | sed -n 's/^worktree //p'; }
+
+# Takes simulator $2 out of checkout $1's list.
+forget_simulator() {
+  local list="$1/.dev/booted-sims" rest
+  if [[ ! -f "$list" ]]; then return 0; fi
+  rest="$(grep -vxF "$2" "$list" || true)"
+  if [[ -n "$rest" ]]; then echo "$rest" > "$list"; else rm -f "$list"; fi
+}
+
+# Notes that checkout $1 is booting simulator $2. It is off now, so whoever had it listed is done
+# with it (a restart of the Mac turns them all off), and mustn't shut it down later.
+claim_simulator() {
+  local path
+  while read -r path; do forget_simulator "$path" "$2"; done < <(checkouts "$1")
+  echo "$2" >> "$1/.dev/booted-sims"
+}
+
+# Takes the simulators that are off out of checkout $1's list.
+forget_off_simulators() {
+  local on udid
+  if [[ ! -f "$1/.dev/booted-sims" ]]; then return 0; fi
+  on="$(simulators_on)" || return 0
+  for udid in $(<"$1/.dev/booted-sims"); do
+    if [[ "$on" != *"$udid"* ]]; then forget_simulator "$1" "$udid"; fi
+  done
 }
 
 # The folder of another worktree of $1 that booted simulator $2, if there is one.
@@ -106,7 +164,7 @@ simulator_user() {
       echo "$path"
       return 0
     fi
-  done < <(git -C "$root" worktree list --porcelain | sed -n 's/^worktree //p')
+  done < <(checkouts "$root")
 }
 
 # --- How busy the Mac is ---------------------------------------------------------------------

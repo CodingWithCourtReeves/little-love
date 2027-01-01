@@ -57,13 +57,13 @@ tunnel_url() { # $1 = tunnel name → its public https url
 
 # The tunnels' addresses are fixed, so only one checkout can have them. Another one's are not
 # ours to close: someone may be using the phones with it.
-stop_own_processes "$ROOT_DIR" api tunnels
-others="$(dev_processes tunnels)"
+others="$(other_tunnels "$ROOT_DIR" | head -1)"
 if [[ -n "$others" ]]; then
   echo "✗ Another checkout is serving the phones: ${others#* }" >&2
   echo "  When nobody is using it, run ./scripts/dev-phones.sh down there (or: kill ${others%% *})." >&2
   exit 1
 fi
+stop_own_processes "$ROOT_DIR" api tunnels
 
 echo "▶ 1/4 postgres + minio (docker)…"
 docker compose -f docker-compose.yml -f docker-compose.minio.yml up -d postgres minio minio-init >/dev/null

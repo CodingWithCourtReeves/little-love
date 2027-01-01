@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # scripts/dev-down.sh: closes what this checkout started, and removes what finished work left.
 #
-#   scripts/dev-down.sh                      stop this checkout's api server, tunnels, simulators
-#                                            and containers. Its database and photos stay.
+#   scripts/dev-down.sh                      stop this checkout's api server, tunnels, flutter
+#                                            run, simulators and containers. Its database and photos stay.
 #   scripts/dev-down.sh --wipe               the same, then delete this worktree's database,
 #                                            photos, network and image. For merged or dropped work.
 #   scripts/dev-down.sh --gone               list what deleted worktrees left in Docker
@@ -10,7 +10,7 @@
 #
 # A project in Docker is named after its folder alone, so another app in a folder of the same
 # name shares the name. Each command checks which folder the containers came from first, and
-# notes the projects it stopped in .git/dev-projects, to know them once the containers are gone.
+# notes their volumes in .git/dev-projects, to know them once the containers are gone.
 #
 # --wipe and --delete are permanent. A dev database can hold the test phones' accounts, and
 # losing it means signing up and pairing them again. --wipe refuses the main checkout.
@@ -27,10 +27,12 @@ NL=$'\n'
 # Bash drops `set -e` inside $(...), so the functions below return on each failure: a step that
 # failed must never make a live worktree look deleted.
 
-# The compose project dev-env.sh gives the checkout at $1.
+# The compose project dev-env.sh gives the checkout at $1. Exits with 3 for a name compose
+# refuses, like v1.2: that checkout can't have anything in Docker.
 project_of() (
-  cd "$1" && source "$ROOT/scripts/dev-env.sh" &&
-    [[ "$COMPOSE_PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] && echo "$COMPOSE_PROJECT_NAME"
+  cd "$1" && source "$ROOT/scripts/dev-env.sh" || exit 1
+  if [[ ! "$COMPOSE_PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then exit 3; fi
+  echo "$COMPOSE_PROJECT_NAME"
 )
 
 # Whether the lines in $1 include the line $2.
@@ -38,12 +40,39 @@ has_line() { [[ "$NL$1$NL" == *"$NL$2$NL"* ]]; }
 
 git_folder() { (cd "$ROOT" && cd "$(git rev-parse "$1")" && pwd -P); }
 
-# The projects this repo has stopped, noted while their containers still proved whose they were.
-noted() { [[ -f "$NOTED" ]] && grep -qxF "$1" "$NOTED"; }
-note() { if ! noted "$1"; then echo "$1" >> "$NOTED"; fi; }
+# The names of project $1's database and photo volumes.
+volumes_of() {
+  local all
+  all="$(docker volume ls --filter "label=$LABEL=$1" --format '{{.Name}}')" || return 1
+  grep -xE "$1_(pgdata|miniodata)" <<<"$all" || true
+}
+# The same, each with the time it was made, so a later volume of the same name isn't taken for it.
+dated_volumes_of() {
+  local names
+  names="$(volumes_of "$1")" || return 1
+  # shellcheck disable=SC2086 # Docker's names have no spaces.
+  if [[ -n "$names" ]]; then docker volume inspect --format '{{.Name}} {{.CreatedAt}}' $names; fi
+}
+
+# The volumes this repo's projects had, noted while their containers still proved whose they were.
+# noted: whether that is so for all of project $1's volumes.
+noted() {
+  local volumes line
+  volumes="$(dated_volumes_of "$1")" || return 1
+  if [[ -z "$volumes" || ! -f "$NOTED" ]]; then return 1; fi
+  while IFS= read -r line; do
+    if ! grep -qxF "$line" "$NOTED"; then return 1; fi
+  done <<<"$volumes"
+}
+note() {
+  local volumes
+  volumes="$(dated_volumes_of "$1")" || return 1
+  forget "$1"
+  if [[ -n "$volumes" ]]; then echo "$volumes" >> "$NOTED"; fi
+}
 forget() {
-  if ! noted "$1"; then return 0; fi
-  grep -vxF "$1" "$NOTED" > "$NOTED.new" || true
+  if [[ ! -f "$NOTED" ]]; then return 0; fi
+  grep -vE "^$1_(pgdata|miniodata) " "$NOTED" > "$NOTED.new" || true
   mv "$NOTED.new" "$NOTED"
 }
 
@@ -61,13 +90,16 @@ check_ours() {
 
 # The project of every checkout whose folder exists, one per line.
 live_projects() {
-  local worktrees line path mine all="" IFS=$'\n'
+  local worktrees line path mine status all="" IFS=$'\n'
   worktrees="$(git -C "$ROOT" worktree list --porcelain)" || return 1
   set -f
   for line in $worktrees; do
     path="${line#worktree }"
     if [[ "$path" == "$line" || ! -d "$path" ]]; then continue; fi
-    line="$(project_of "$path")" || { echo "Couldn't read the worktree at $path." >&2; return 1; }
+    status=0
+    line="$(project_of "$path")" || status=$?
+    if [[ $status -eq 3 ]]; then continue; fi
+    if [[ $status -ne 0 ]]; then echo "Couldn't read the worktree at $path." >&2; return 1; fi
     all+="$line$NL"
   done
   mine="$(project_of "$ROOT")" || return 1
@@ -77,7 +109,7 @@ live_projects() {
 
 # What deleted worktrees left, one "<kind> <project>" per line:
 #   ours    every container came from a folder of this repo that is gone, or there are none left
-#           and dev-down.sh noted the project when it removed them
+#           and dev-down.sh noted the volumes when it removed them
 #   unsure  it may be another app's: only volumes are left, or another folder uses the name too
 leftovers() {
   local main live containers volumes line project dir mixed="" seen="" IFS=$'\n'
@@ -117,8 +149,7 @@ remove() {
   note "$project" # so a run that fails halfway can be finished
   containers="$(docker ps -aq --filter "label=$LABEL=$project")"
   networks="$(docker network ls --filter "label=$LABEL=$project" --format '{{.Name}}')"
-  volumes="$(docker volume ls --filter "label=$LABEL=$project" --format '{{.Name}}' |
-    grep -xE "${project}_(pgdata|miniodata)" || true)"
+  volumes="$(volumes_of "$project")"
   images="$(docker image ls -q "$project-api")"
   if [[ -z "$containers$networks$volumes$images" ]]; then
     echo "Nothing in Docker to remove for $project."
@@ -171,10 +202,13 @@ check_wipe() {
 }
 
 stop() {
-  local project containers
-  stop_own_processes "$ROOT" api tunnels flutter
-  stop_own_simulators "$ROOT"
-  echo "Stopped this checkout's api server, tunnels, flutter run and simulators."
+  local project containers failed=""
+  # One that won't stop mustn't keep the rest running.
+  stop_own_processes "$ROOT" api tunnels flutter || failed=yes
+  stop_own_simulators "$ROOT" || failed=yes
+  if [[ -z "$failed" ]]; then
+    echo "Stopped this checkout's api server, tunnels, flutter run and simulators."
+  fi
   need_docker stopped
   project="$(project_of "$ROOT")"
   check_ours "$project"
@@ -185,6 +219,10 @@ stop() {
       -f docker-compose.minio.yml down --remove-orphans)
   fi
   echo "No containers are left for $project."
+  if [[ -n "$failed" ]]; then
+    echo "Not everything stopped, see above. Run this again once it has." >&2
+    exit 1
+  fi
 }
 
 usage() {

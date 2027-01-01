@@ -89,11 +89,12 @@ side by side without colliding. `source scripts/dev-env.sh` to load them.
 
 **Caveat:** `dev-phones` and `dev-attachments` use fixed MinIO ports
 (9000/9001), and the ngrok domains are fixed too, so only one worktree can run
-those at a time. A second one refuses to start, or fails with "port is already
-allocated". Once you've checked nobody is using the other one, free it by
-stopping the other worktree's MinIO (`docker stop
+those at a time. Once you've checked nobody is using the other one: if
+`dev-phones` says another checkout is serving the phones, run
+`./scripts/dev-phones.sh down` there; if it fails with "port is already
+allocated", stop that worktree's MinIO (`docker stop
 <other-COMPOSE_PROJECT_NAME>-minio-1`, which is reversible and loses no data),
-not by tearing it down. `sim-couple` gives each worktree its own MinIO ports
+don't tear it down. `sim-couple` gives each worktree its own MinIO ports
 (9100/9200 + offset), so it doesn't clash.
 
 ### Local backend (simulator / desktop)

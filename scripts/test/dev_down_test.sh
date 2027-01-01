@@ -43,7 +43,8 @@ done
 rm -rf "$REPO/trees/deleted"
 KEPT="$REPO/trees/kept"
 
-# Each line of $STATE: <kind> <name> <project> <running|-> <the container's folder|->
+# Each line of $STATE: <kind> <name> <project> <running|-> <a container's folder, or the time a
+# volume was made>
 export STATE="$TMP/state" LOG="$TMP/log"
 cat > "$TMP/bin/docker" <<'D'
 #!/usr/bin/env bash
@@ -59,6 +60,11 @@ case "$1" in ps | rm) kind=container ;; *) kind="$1" ;; esac
 if [[ "$1" == rm || "${2:-}" == rm ]]; then
   echo "$*" >> "$LOG"
   for a in "$@"; do sed -i.bak "/^$kind $a /d" "$STATE"; done
+  exit 0
+fi
+if [[ "$1 $2" == "volume inspect" ]]; then # --format '{{.Name}} {{.CreatedAt}}' <name>...
+  shift 4
+  for a in "$@"; do sed -n -E "s/^volume ($a) [^ ]+ [^ ]+ (.*)/\1 \2/p" "$STATE"; done
   exit 0
 fi
 if [[ "$1 $2" == "image ls" ]]; then grep -o "^image ${*: -1} " "$STATE" || true; exit 0; fi
@@ -84,7 +90,7 @@ D
 cat > "$TMP/bin/xcrun" <<'D'
 #!/usr/bin/env bash
 echo "$*" >> "$LOG"
-if [[ "$*" == "simctl list"* ]]; then echo "${STUCK_SIM:-}"; fi
+if [[ "$*" == "simctl list"* ]]; then echo "${STUCK_SIM:-}"; exit "${LIST_STATUS:-0}"; fi
 D
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH"
@@ -157,9 +163,14 @@ expect "$(alive $theirs)" yes "leaves another checkout's api server alone"
 expect "$(alive $other)" yes "leaves other programs in its folder alone"
 expect "$(grep -c '^simctl shutdown SIM-' "$LOG")" 2 "shuts down the simulators it booted"
 echo SIM-3 > "$KEPT/.dev/booted-sims"
+reset
 status=0
 STUCK_SIM=SIM-3 "$KEPT/scripts/dev-down.sh" >/dev/null 2>&1 || status=$?
 expect "$status $(cat "$KEPT/.dev/booted-sims")" "1 SIM-3" "says so when one stays on, and remembers it"
+expect "$(grep -c c-kept "$STATE" || true)" 0 "still stops the containers then"
+status=0
+LIST_STATUS=1 "$KEPT/scripts/dev-down.sh" >/dev/null 2>&1 || status=$?
+expect "$status $(cat "$KEPT/.dev/booted-sims" 2>/dev/null)" "1 SIM-3" "remembers one it couldn't check"
 "$KEPT/scripts/dev-down.sh" >/dev/null
 : > "$LOG"
 "$KEPT/scripts/dev-down.sh" >/dev/null
@@ -192,6 +203,14 @@ reset
 expect "$(left)" "${all/c-kept n-kept kept_pgdata kept_miniodata kept-api /}" "works after an earlier stop"
 expect "$(cat "$NOTED")" "" "forgets the project then"
 refuses 1 "refuses data it can't prove is its own" "$REPO/trees/Kept-2/scripts/dev-down.sh" --wipe
+# remade <project>: its volumes were removed some other way, and another app made its own.
+remade() { sed -i.bak -E "s/^(volume $1_[^ ]+ .*) -$/\1 later/" "$STATE"; }
+reset
+"$KEPT/scripts/dev-down.sh" >/dev/null
+remade kept
+before="$(left)" status=0
+"$KEPT/scripts/dev-down.sh" --wipe >/dev/null 2>&1 || status=$?
+expect "$status $(left)" "1 $before" "refuses volumes made after the ones it noted"
 reset
 echo "volume kept_other kept - -" >> "$STATE"
 "$KEPT/scripts/dev-down.sh" --wipe >/dev/null
@@ -210,8 +229,14 @@ expect "$(down --gone | tr '\n' '|')" \
   "deleted|old|busy (still running)|A worktree that was renamed shows up here under its old name, so check before deleting.|These may be another app's, so this script won't delete them:|  web|  maybe|" \
   "lists what deleted worktrees left, and what it can't be sure of"
 expect "$(left)" "$all" "removes nothing"
-echo maybe > "$NOTED"
+printf '%s -\n' maybe_pgdata maybe_miniodata > "$NOTED"
 expect "$(down --gone | sed -n 4p)" maybe "knows a project dev-down.sh stopped before its worktree was deleted"
+remade maybe
+expect "$(down --gone | tail -1)" "  maybe" "isn't sure once those volumes were replaced"
+reset
+git -C "$REPO" worktree add -q --detach "$REPO/trees/v1.2"
+expect "$(down --gone | head -1)" deleted "works beside a worktree whose name Docker can't use"
+git -C "$REPO" worktree remove "$REPO/trees/v1.2"
 
 echo "--delete"
 reset
@@ -256,6 +281,35 @@ expect "$(programs api tunnels flutter)" "1 /folder 2 /folder 4 /folder 6 /folde
 echo SIM-9 > "$KEPT/.dev/booted-sims"
 expect "$(simulator_user "$REPO" SIM-9)" "$KEPT" "knows which worktree has a simulator"
 expect "$(simulator_user "$KEPT" SIM-9)" "" "doesn't count a worktree's own"
+printf 'SIM-8\nSIM-9\n' > "$KEPT/.dev/booted-sims"
+mkdir -p "$REPO/.dev"
+echo SIM-9 > "$REPO/.dev/booted-sims"
+claim_simulator "$REPO" SIM-9
+expect "$(cat "$REPO/.dev/booted-sims")|$(cat "$KEPT/.dev/booted-sims")" "SIM-9|SIM-8" \
+  "takes a simulator that was off over from the worktree that had it"
+printf 'SIM-8\nSIM-9\n' > "$REPO/.dev/booted-sims"
+STUCK_SIM=SIM-9 forget_off_simulators "$REPO"
+expect "$(cat "$REPO/.dev/booted-sims")" SIM-9 "forgets its own that are off by now"
+LIST_STATUS=1 forget_off_simulators "$REPO"
+expect "$(cat "$REPO/.dev/booted-sims")" SIM-9 "forgets none when it can't check"
+
+# phones <checkout> <tunnels' folder> <folder of the server on 7707>: says what the two checks say.
+phones() {
+  (
+    root="$1" tunnels="$2" server="$3"
+    dev_processes() {
+      if [[ "$*" == *tunnels* && -n "$tunnels" ]]; then echo "4 $tunnels"; fi
+      if [[ "$*" == *api* && -n "$server" ]]; then echo "1 $server"; fi
+    }
+    lsof() { if [[ -n "$server" ]]; then echo 1; fi; }
+    if serving_phones "$root"; then printf 'serving '; fi
+    other_tunnels "$root"
+  )
+}
+expect "$(phones "$KEPT" "$KEPT" "$KEPT")" "serving " "knows a checkout with the tunnels serves the phones"
+expect "$(phones "$KEPT" "$REPO" "$KEPT")" "serving 4 $REPO" "and one whose server another's tunnels point to"
+expect "$(phones "$KEPT" "$REPO" "$REPO")" "4 $REPO" "and that another one does"
+expect "$(phones "$KEPT" "" "$KEPT")" "" "and that nobody does without tunnels"
 
 echo "with_limit"
 # Docker ignores the alarm signal, so this does too.
