@@ -19,7 +19,6 @@ import '../attachment/attachment_descriptor.dart';
 import '../attachment/attachment_download.dart';
 import '../attachment/media_actions.dart';
 import '../attachment/staged_attachment.dart';
-import '../attachment/thumbnail.dart';
 import '../diagnostics/crash_reporting.dart';
 import '../audio/message_feedback.dart';
 import '../audio/playback_provider.dart';
@@ -61,6 +60,7 @@ import 'message_db.dart';
 import 'message_search.dart';
 import 'message_search_page.dart';
 import 'message_store.dart';
+import 'play_badge.dart';
 import 'partner_status_line.dart';
 import 'reaction_badge.dart';
 import 'reaction_burst.dart';
@@ -71,6 +71,7 @@ import 'search_match_bar.dart';
 import 'search_terms.dart';
 import 'send_issue_caption.dart';
 import 'staged_media_store.dart';
+import 'staged_media_strip.dart';
 import 'status_marker.dart';
 import 'time_format.dart';
 import 'typing_state.dart';
@@ -2041,7 +2042,14 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     if (issue == null) {
       result = content;
     } else {
-      final tappable = widget.onRetry != null && issue.failed
+      final withCaption = Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          content,
+          SendIssueCaption(failed: issue.failed),
+        ],
+      );
+      result = widget.onRetry != null && issue.failed
           ? GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: () {
@@ -2049,16 +2057,9 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
                   widget.onRetry!(id);
                 }
               },
-              child: content,
+              child: withCaption,
             )
-          : content;
-      result = Column(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          tappable,
-          SendIssueCaption(failed: issue.failed),
-        ],
-      );
+          : withCaption;
     }
 
     // Keyed so a jump-to-message (search) can ensureVisible it; pulses a tint
@@ -2098,30 +2099,33 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
   /// gestures and, once someone has reacted, the reaction badge (#79) on its
   /// top corner toward the middle of the screen.
   Widget _side(Msg m, bool mine, {required Widget child}) {
-    final alignment = mine ? Alignment.centerRight : Alignment.centerLeft;
-    final bubble = _bubbleGestures(m, mine, child);
-    if (m.reactions.isEmpty) return Align(alignment: alignment, child: bubble);
     return Align(
-      alignment: alignment,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          Padding(
-            padding: EdgeInsets.only(
-              top: _badgeLift,
-              left: mine ? _badgeInset : 0,
-              right: mine ? 0 : _badgeInset,
-            ),
-            child: bubble,
+      alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+      child: _withBadge(m, mine, _bubbleGestures(m, mine, child)),
+    );
+  }
+
+  /// [bubble] with [m]'s reactions, if any, on its top inner corner.
+  Widget _withBadge(Msg m, bool mine, Widget bubble) {
+    if (m.reactions.isEmpty) return bubble;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Padding(
+          padding: EdgeInsets.only(
+            top: _badgeLift,
+            left: mine ? _badgeInset : 0,
+            right: mine ? 0 : _badgeInset,
           ),
-          Positioned(
-            top: 0,
-            left: mine ? 0 : null,
-            right: mine ? null : 0,
-            child: _burstingBadge(m),
-          ),
-        ],
-      ),
+          child: bubble,
+        ),
+        Positioned(
+          top: 0,
+          left: mine ? 0 : null,
+          right: mine ? null : 0,
+          child: _burstingBadge(m),
+        ),
+      ],
     );
   }
 
@@ -2246,32 +2250,82 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     if (m.attachment != null) {
       final att = m.attachment!;
       // Voice memos read as a chat bubble (same background + tail as text),
-      // with the player inside; images keep their edge-to-edge media tile.
+      // with the player inside. A photo or video stands on its own, with its
+      // quote above and its caption below in bubbles of their own (iMessage).
       if (att.isAudio) return _audioBubble(m, mine, position, marker, att);
-      return _side(
-        m,
-        mine,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 2),
-          child: _MediaBubble(
-            msg: m,
-            isMe: mine,
-            marker: marker,
-            captionHighlights: searchMatchRanges(m.body, _searchQueryFor(m)),
-            captionHighlightStyle: _searchMarkFor(m),
-            onOpen: () => widget.onOpenAttachment?.call(att),
-            replyBanner: m.replyTo == null
-                ? null
-                : _replyQuoteBanner(m, onUserBubble: mine),
-          ),
+      final hasCaption = m.body.isNotEmpty;
+      // Lines the picture up with the bubbles, which keep this much free on
+      // the sender's side for their tail.
+      final gutter = EdgeInsets.only(
+        left: mine ? 0 : BubbleBackground.tailGutter,
+        right: mine ? BubbleBackground.tailGutter : 0,
+      );
+      // Not [_side]: a reaction belongs on the picture's corner, and a wide
+      // caption would pull it away.
+      return Align(
+        alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: mine
+              ? CrossAxisAlignment.end
+              : CrossAxisAlignment.start,
+          children: [
+            if (m.replyTo != null)
+              Container(
+                constraints: const BoxConstraints(
+                  maxWidth: _MediaTile.maxWidth,
+                ),
+                margin: gutter.copyWith(bottom: 3),
+                padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+                decoration: BoxDecoration(
+                  color: mine
+                      ? context.palette.bubbleUserBg
+                      : context.palette.bubblePartnerBg,
+                  borderRadius: BorderRadius.circular(_MediaTile.radius),
+                ),
+                child: _replyQuoteBanner(m, onUserBubble: mine),
+              ),
+            Padding(
+              padding: gutter,
+              child: _withBadge(
+                m,
+                mine,
+                _bubbleGestures(
+                  m,
+                  mine,
+                  _MediaTile(
+                    key: Key('photo-${m.clientMsgId ?? m.id}'),
+                    msg: m,
+                    marker: marker,
+                    // The caption's bubble carries the time and the sent/read mark.
+                    showMeta: !hasCaption,
+                    // A failed one leaves the tap to the run's retry.
+                    onOpen:
+                        widget.onRetry != null &&
+                            m.sendStatus == SendStatus.failed
+                        ? null
+                        : () => widget.onOpenAttachment?.call(att),
+                  ),
+                ),
+              ),
+            ),
+            if (hasCaption) ...[
+              const SizedBox(height: 3),
+              _bubbleGestures(
+                m,
+                mine,
+                _textBubble(
+                  m,
+                  mine,
+                  position,
+                  child: _bubbleBody(m, mine, marker),
+                ),
+              ),
+            ],
+          ],
         ),
       );
     }
-    // Cap the bubble so there's always a gutter on the opposite side, like
-    // iMessage/Telegram. A fixed 480 never bites on a phone, so fall back to a
-    // fraction of the viewport; the 480 ceiling keeps desktop bubbles sane.
-    final viewportFraction = MediaQuery.sizeOf(context).width * 0.78;
-    final maxBubbleWidth = viewportFraction < 480 ? viewportFraction : 480.0;
     final showSenderLabel = !mine && widget.room.members.length >= 3;
     // iMessage-style "jumbomoji": a message of just 1–3 emoji renders large and
     // bubble-less, with a single emoji biggest and shrinking toward three. 4+
@@ -2312,11 +2366,6 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         ),
       );
     }
-    final bubbleColor = mine
-        ? context.palette.bubbleUserBg
-        : context.palette.bubblePartnerBg;
-    // No outline on mine; a faint edge on the partner's pale bubble (#87).
-    final bubbleBorder = mine ? null : context.palette.bubblePartnerEdge;
     return _side(
       m,
       mine,
@@ -2340,36 +2389,57 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
                 ),
               ),
             ),
-          Container(
-            constraints: BoxConstraints(maxWidth: maxBubbleWidth),
-            child: CustomPaint(
-              key: Key('bubble-bg-${m.clientMsgId ?? m.id}'),
-              painter: BubbleBackground(
-                color: bubbleColor,
-                border: bubbleBorder,
-                mine: mine,
-                tail: position.hasTail,
-                radius: BubbleBackground.cornersFor(position, mine: mine),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 10,
-                ),
-                child: m.replyTo == null
-                    ? _bubbleBody(m, mine, marker)
-                    : Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _replyQuoteBanner(m, onUserBubble: mine),
-                          _bubbleBody(m, mine, marker),
-                        ],
-                      ),
-              ),
-            ),
+          _textBubble(
+            m,
+            mine,
+            position,
+            child: m.replyTo == null
+                ? _bubbleBody(m, mine, marker)
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _replyQuoteBanner(m, onUserBubble: mine),
+                      _bubbleBody(m, mine, marker),
+                    ],
+                  ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// The bubble behind a text message or a photo's caption.
+  Widget _textBubble(
+    Msg m,
+    bool mine,
+    RunPosition position, {
+    required Widget child,
+  }) {
+    // Cap the bubble so there's always a gutter on the opposite side, like
+    // iMessage/Telegram. A fixed 480 never bites on a phone, so fall back to a
+    // fraction of the viewport; the 480 ceiling keeps desktop bubbles sane.
+    final viewportFraction = MediaQuery.sizeOf(context).width * 0.78;
+    final maxBubbleWidth = viewportFraction < 480 ? viewportFraction : 480.0;
+    return Container(
+      constraints: BoxConstraints(maxWidth: maxBubbleWidth),
+      child: CustomPaint(
+        key: Key('bubble-bg-${m.clientMsgId ?? m.id}'),
+        painter: BubbleBackground(
+          color: mine
+              ? context.palette.bubbleUserBg
+              : context.palette.bubblePartnerBg,
+          // No outline on mine; a faint edge on the partner's pale bubble
+          // (#87).
+          border: mine ? null : context.palette.bubblePartnerEdge,
+          mine: mine,
+          tail: position.hasTail,
+          radius: BubbleBackground.cornersFor(position, mine: mine),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: child,
+        ),
       ),
     );
   }
@@ -2849,7 +2919,6 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
           children: [
             if (_editingId != null) _editBanner(),
             if (_replyDraft != null) _replyBanner(),
-            if (staged.isNotEmpty) _stagingTray(staged),
             // Scope recorder-driven rebuilds (timer + live waveform fire
             // ~15×/sec) to the composer only, so the message list isn't
             // re-sorted/re-itemized on every tick while recording.
@@ -2864,6 +2933,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
                   // the field grows, instead of drifting to the vertical center.
                   Expanded(
                     child: ClipRRect(
+                      key: const Key('composer-box'),
                       borderRadius: BorderRadius.circular(22),
                       child: BackdropFilter(
                         // Apple-style material: blur the messages behind, then
@@ -2895,89 +2965,116 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
                               _recorder.state == RecorderState.recording ||
                                   _recorder.state == RecorderState.locked
                               ? _recordingStrip()
-                              : Row(
-                                  crossAxisAlignment: CrossAxisAlignment.end,
+                              : Column(
+                                  mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    if (widget.onPickMedia != null)
-                                      IconButton(
-                                        key: const Key('composer-attach'),
-                                        onPressed: _pickMedia,
-                                        icon: Icon(
-                                          Icons.attach_file,
-                                          color: context.palette.textMuted,
-                                          size: 22,
-                                        ),
-                                        tooltip: 'Attach a photo or video',
+                                    if (staged.isNotEmpty)
+                                      StagedMediaStrip(
+                                        items: staged,
+                                        onRemove: _removeStaged,
                                       ),
-                                    Expanded(
-                                      child: Shortcuts(
-                                        shortcuts: shortcuts,
-                                        child: Actions(
-                                          actions: {
-                                            _SendIntent:
-                                                CallbackAction<_SendIntent>(
-                                                  onInvoke: (_) {
-                                                    _submitFromIntent();
-                                                    return null;
-                                                  },
-                                                ),
-                                          },
-                                          child: TextField(
-                                            key: const Key('composer'),
-                                            controller: _controller,
-                                            focusNode: _composerFocus,
-                                            onChanged: _onComposerChanged,
-                                            // Match the bubble body (~17pt) so
-                                            // what you type is the size it sends
-                                            // at.
-                                            style: TextStyle(
-                                              fontSize: _bodyFontSize,
-                                              color:
-                                                  context.palette.textPrimary,
+                                    // Keyed: the strip coming and going above
+                                    // must not rebuild the field and drop the
+                                    // keyboard.
+                                    Row(
+                                      key: const Key('composer-row'),
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.end,
+                                      children: [
+                                        if (widget.onPickMedia != null)
+                                          IconButton(
+                                            key: const Key('composer-attach'),
+                                            onPressed: _pickMedia,
+                                            icon: Icon(
+                                              Icons.attach_file,
+                                              color: context.palette.textMuted,
+                                              size: 22,
                                             ),
-                                            minLines: 1,
-                                            maxLines: 10,
-                                            keyboardType:
-                                                TextInputType.multiline,
-                                            textInputAction:
-                                                TextInputAction.newline,
-                                            // Match iMessage/Telegram: capitalize
-                                            // the first letter of each sentence.
-                                            textCapitalization:
-                                                TextCapitalization.sentences,
-                                            decoration: InputDecoration(
-                                              isDense: true,
-                                              hintText: 'Message',
-                                              hintStyle: TextStyle(
-                                                color:
-                                                    context.palette.textMuted,
-                                              ),
-                                              border: InputBorder.none,
-                                              // Lead padding only when the attach
-                                              // button isn't there to provide it.
-                                              contentPadding:
-                                                  EdgeInsets.fromLTRB(
-                                                    widget.onPickMedia != null
-                                                        ? 0
-                                                        : 16,
-                                                    11,
-                                                    16,
-                                                    11,
+                                            tooltip: 'Attach a photo or video',
+                                          ),
+                                        Expanded(
+                                          child: Shortcuts(
+                                            shortcuts: shortcuts,
+                                            child: Actions(
+                                              actions: {
+                                                _SendIntent:
+                                                    CallbackAction<_SendIntent>(
+                                                      onInvoke: (_) {
+                                                        _submitFromIntent();
+                                                        return null;
+                                                      },
+                                                    ),
+                                              },
+                                              child: TextField(
+                                                key: const Key('composer'),
+                                                controller: _controller,
+                                                focusNode: _composerFocus,
+                                                onChanged: _onComposerChanged,
+                                                // Match the bubble body (~17pt) so
+                                                // what you type is the size it sends
+                                                // at.
+                                                style: TextStyle(
+                                                  fontSize: _bodyFontSize,
+                                                  color: context
+                                                      .palette
+                                                      .textPrimary,
+                                                ),
+                                                minLines: 1,
+                                                maxLines: 10,
+                                                keyboardType:
+                                                    TextInputType.multiline,
+                                                textInputAction:
+                                                    TextInputAction.newline,
+                                                // Match iMessage/Telegram: capitalize
+                                                // the first letter of each sentence.
+                                                textCapitalization:
+                                                    TextCapitalization
+                                                        .sentences,
+                                                decoration: InputDecoration(
+                                                  isDense: true,
+                                                  hintText: staged.isEmpty
+                                                      ? 'Message'
+                                                      : 'Add comment or Send',
+                                                  hintStyle: TextStyle(
+                                                    color: context
+                                                        .palette
+                                                        .textMuted,
                                                   ),
+                                                  border: InputBorder.none,
+                                                  // Lead padding only when the attach
+                                                  // button isn't there to provide it.
+                                                  contentPadding:
+                                                      EdgeInsets.fromLTRB(
+                                                        widget.onPickMedia !=
+                                                                null
+                                                            ? 0
+                                                            : 16,
+                                                        11,
+                                                        16,
+                                                        11,
+                                                      ),
+                                                ),
+                                              ),
                                             ),
                                           ),
                                         ),
-                                      ),
+                                        _loveTapSlot(staged),
+                                        if (staged.isNotEmpty)
+                                          _boxedSendButton(),
+                                      ],
                                     ),
-                                    _loveTapSlot(staged),
                                   ],
                                 ),
                         ),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  _trailingButton(staged),
+                  // With photos waiting, Send is inside the box instead.
+                  if (staged.isEmpty ||
+                      _recorder.state != RecorderState.idle) ...[
+                    const SizedBox(width: 8),
+                    _trailingButton(staged),
+                  ],
                 ],
               ),
             ),
@@ -3074,6 +3171,36 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
           width: 44,
           height: 44,
           child: Icon(Icons.arrow_upward, color: Colors.white, size: 22),
+        ),
+      ),
+    );
+  }
+
+  /// Send inside the message box, for when photos are waiting in it: a small
+  /// capsule like iMessage's, in a 44pt tall target.
+  Widget _boxedSendButton() {
+    return Semantics(
+      button: true,
+      label: 'Send',
+      child: GestureDetector(
+        key: const Key('composer-send'),
+        behavior: HitTestBehavior.opaque,
+        onTap: () => _handleSubmit(_controller.text),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(4, 7, 7, 7),
+          child: Container(
+            width: 42,
+            height: 30,
+            decoration: BoxDecoration(
+              color: context.palette.accentUser,
+              borderRadius: BorderRadius.circular(15),
+            ),
+            child: const Icon(
+              Icons.arrow_upward,
+              color: Colors.white,
+              size: 20,
+            ),
+          ),
         ),
       ),
     );
@@ -3287,22 +3414,6 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
             tooltip: 'Cancel reply',
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _stagingTray(List<StagedAttachment> staged) {
-    return Container(
-      key: const Key('staging-tray'),
-      height: 76,
-      margin: const EdgeInsets.only(bottom: 8),
-      alignment: Alignment.centerLeft,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: staged.length,
-        separatorBuilder: (_, _) => const SizedBox(width: 8),
-        itemBuilder: (_, i) =>
-            _StagedChip(item: staged[i], onRemove: () => _removeStaged(i)),
       ),
     );
   }
@@ -3773,219 +3884,81 @@ class _ReactionBarOverlayState extends State<_ReactionBarOverlay>
   }
 }
 
-/// A single staged-media chip in the composer tray: a square preview with a
-/// remove (×) button. Images render their bytes inline; videos extract a poster
-/// frame (async) and overlay a play badge, falling back to a neutral fill while
-/// the frame is being decoded.
-class _StagedChip extends StatefulWidget {
-  const _StagedChip({required this.item, required this.onRemove});
-  final StagedAttachment item;
-  final VoidCallback onRemove;
-
-  @override
-  State<_StagedChip> createState() => _StagedChipState();
-}
-
-class _StagedChipState extends State<_StagedChip> {
-  Future<Uint8List?>? _poster;
-
-  @override
-  void initState() {
-    super.initState();
-    final path = widget.item.videoPath;
-    if (widget.item.isVideo && path != null) {
-      _poster = _buildPoster(path);
-    }
-  }
-
-  Future<Uint8List?> _buildPoster(String path) async {
-    try {
-      return (await buildVideoThumbnail(path)).jpeg;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: 64,
-      height: 64,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(10),
-            child: SizedBox(width: 64, height: 64, child: _preview()),
-          ),
-          Positioned(
-            top: -6,
-            right: -6,
-            child: GestureDetector(
-              onTap: widget.onRemove,
-              child: Container(
-                decoration: const BoxDecoration(
-                  color: Color(0xCC140C12),
-                  shape: BoxShape.circle,
-                ),
-                padding: const EdgeInsets.all(2),
-                child: const Icon(Icons.close, size: 16, color: Colors.white),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _preview() {
-    if (!widget.item.isVideo) {
-      // Decode at tile resolution, not full-res: the chip is 64pt (~192px on a
-      // 3× screen), so cap the decoded bitmap at 256px. Without this a multi-
-      // pick of large photos decodes each one to a full-resolution RGBA bitmap
-      // (tens of MB apiece) just to paint a thumbnail — a real jetsam path on a
-      // 3 GB iPhone. The raw bytes still ride on the item for send/encrypt.
-      return Image.memory(
-        widget.item.bytes,
-        fit: BoxFit.cover,
-        cacheWidth: 256,
-      );
-    }
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        FutureBuilder<Uint8List?>(
-          future: _poster,
-          builder: (_, snap) => snap.data != null
-              ? Image.memory(snap.data!, fit: BoxFit.cover, cacheWidth: 256)
-              : Container(color: context.palette.bgSurfaceAlt),
-        ),
-        const Center(child: _PlayBadge(size: 26)),
-      ],
-    );
-  }
-}
-
-class _MediaBubble extends StatelessWidget {
-  const _MediaBubble({
+/// A photo or video in the chat: just the picture with rounded corners, in
+/// its own shape. No bubble and no tail, like iMessage.
+class _MediaTile extends StatelessWidget {
+  const _MediaTile({
+    super.key,
     required this.msg,
-    required this.isMe,
     required this.marker,
+    required this.showMeta,
     required this.onOpen,
-    this.replyBanner,
-    this.captionHighlights = const [],
-    this.captionHighlightStyle,
   });
   final Msg msg;
-  final bool isMe;
   final _Marker? marker;
-  final VoidCallback onOpen;
 
-  /// In-chat search matches in the caption (#96): media match on their caption
-  /// only. Drawn with [captionHighlightStyle] over the caption's style.
-  final List<TextRange> captionHighlights;
-  final TextStyle? captionHighlightStyle;
+  /// Whether the time and sent/read mark sit on the picture.
+  final bool showMeta;
 
-  /// Telegram-style reply quote, rendered above the media tile inside the same
-  /// bubble. Null when this media isn't a reply.
-  final Widget? replyBanner;
+  /// Null leaves the tap to whatever is around the tile.
+  final VoidCallback? onOpen;
+
+  static const double maxWidth = 240;
+  static const double _maxHeight = 300;
+  static const double radius = 18;
 
   @override
   Widget build(BuildContext context) {
     final d = msg.attachment!;
-    final aspect = (d.width > 0 && d.height > 0) ? d.width / d.height : 4 / 3;
+    final shape = (d.width > 0 && d.height > 0) ? d.width / d.height : 4 / 3;
+    // Only the extremes are cropped.
+    final aspect = shape.clamp(0.5, 1.9);
+    final width = math.min(maxWidth, _maxHeight * aspect);
     final sending = msg.sendStatus == SendStatus.sending;
     return GestureDetector(
       onTap: onOpen,
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 240),
-        padding: const EdgeInsets.all(4),
-        decoration: BoxDecoration(
-          color: isMe
-              ? context.palette.bubbleUserBg
-              : context.palette.bubblePartnerBg,
-          borderRadius: BorderRadius.circular(18),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (replyBanner != null)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(2, 1, 2, 5),
-                child: replyBanner,
-              ),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: AspectRatio(
-                aspectRatio: aspect.clamp(0.6, 1.9),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    // Video keeps its poster thumb; a photo loads the full
-                    // decrypted image (thumb shown until it arrives) so the
-                    // tile is sharp rather than an upscaled thumbnail.
-                    d.isVideo
-                        ? _ThumbImage(thumbB64: d.thumbB64)
-                        : _MediaImage(descriptor: d),
-                    if (d.isVideo) const Center(child: _PlayBadge()),
-                    if (sending)
-                      Container(
-                        color: const Color(0x57F4EBEC),
-                        child: const Center(
-                          child: SizedBox(
-                            width: 30,
-                            height: 30,
-                            child: CircularProgressIndicator(strokeWidth: 3),
-                          ),
-                        ),
-                      ),
-                    // Time + read marker, on a scrim over the image bottom-right
-                    // (the spinner already conveys the in-flight state).
-                    if (!sending)
-                      Positioned(
-                        right: 6,
-                        bottom: 6,
-                        child: _MediaMeta(
-                          time: clockTime(
-                            msg.ts.toLocal(),
-                            use24h: MediaQuery.alwaysUse24HourFormatOf(context),
-                          ),
-                          marker: marker,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-            // Caption (the message sent with the media) renders under the tile,
-            // keeping the photo + words in one bubble.
-            if (msg.body.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(6, 6, 4, 2),
-                child: Text.rich(
-                  TextSpan(
-                    children: [
-                      for (final piece in splitByRanges(
-                        msg.body,
-                        0,
-                        captionHighlights,
-                      ))
-                        TextSpan(
-                          text: piece.text,
-                          style: piece.marked ? captionHighlightStyle : null,
-                        ),
-                    ],
-                  ),
-                  style: TextStyle(
-                    color: isMe
-                        ? context.palette.bubbleUserText
-                        : context.palette.textPrimary,
-                    fontSize: 15,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: SizedBox(
+          width: width,
+          height: width / aspect,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // Video keeps its poster thumb; a photo loads the full
+              // decrypted image (thumb shown until it arrives) so the
+              // tile is sharp rather than an upscaled thumbnail.
+              d.isVideo
+                  ? _ThumbImage(thumbB64: d.thumbB64)
+                  : _MediaImage(descriptor: d),
+              if (d.isVideo) const Center(child: PlayBadge()),
+              if (sending)
+                Container(
+                  color: const Color(0x57F4EBEC),
+                  child: const Center(
+                    child: SizedBox(
+                      width: 30,
+                      height: 30,
+                      child: CircularProgressIndicator(strokeWidth: 3),
+                    ),
                   ),
                 ),
-              ),
-          ],
+              // Time + read marker, on a scrim over the image bottom-right
+              // (the spinner already conveys the in-flight state).
+              if (!sending && showMeta)
+                Positioned(
+                  right: 8,
+                  bottom: 8,
+                  child: _MediaMeta(
+                    time: clockTime(
+                      msg.ts.toLocal(),
+                      use24h: MediaQuery.alwaysUse24HourFormatOf(context),
+                    ),
+                    marker: marker,
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );
@@ -4156,26 +4129,6 @@ class _MediaImageState extends ConsumerState<_MediaImage> {
             ),
     );
   }
-}
-
-class _PlayBadge extends StatelessWidget {
-  const _PlayBadge({this.size = 52});
-  final double size;
-  @override
-  Widget build(BuildContext context) => Container(
-    width: size,
-    height: size,
-    decoration: BoxDecoration(
-      color: const Color(0x6B140C12),
-      shape: BoxShape.circle,
-      border: Border.all(color: const Color(0xBFFFFFFF), width: 1.5),
-    ),
-    child: Icon(
-      Icons.play_arrow_rounded,
-      color: Colors.white,
-      size: size * 0.58,
-    ),
-  );
 }
 
 /// One-shot "pop" for a newly-arrived message: a quick scale-up from the

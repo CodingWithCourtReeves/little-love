@@ -238,8 +238,9 @@ class FileContent extends MessageContent {
   const FileContent(this.descriptor, {this.caption, this.replyTo});
   final AttachmentDescriptor descriptor;
 
-  /// Optional text sent alongside the file, rendered as a caption under the
-  /// media tile (one bubble). Null/empty when the attachment has no caption.
+  /// Optional text sent alongside the file, drawn in a bubble of its own under
+  /// the picture. One message with the file, so it is one unread. Null/empty
+  /// when the attachment has no caption.
   final String? caption;
 
   /// Set when this attachment is a reply quoting an earlier message.
