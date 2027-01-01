@@ -46,8 +46,9 @@ A new kind, `photos`. One photo or video on its own stays `file`.
   once updated (`UnsupportedContent`), so nothing is lost.
 - A descriptor may carry `preview`: `{blob_key, key, nonce}`, a second encrypted
   file with a JPEG up to 1080 px. `thumb` shrinks to a blurry placeholder of at
-  most 800 bytes. Twenty photos then fit the 96 KiB limit with room for a
-  caption.
+  most 1,000 bytes. Twenty photos then fit the 96 KiB limit with room for a
+  caption. One photo on its own keeps its clearer inline picture, which older
+  versions show.
 - A reaction may carry `photo`, the index it is on; so may a reply's reference.
   Without it, the whole message (or its first photo) is meant.
 
@@ -70,7 +71,8 @@ an encrypted message, as before.
 - **Failure that isn't the connection** (three tries, or the local file is gone):
   "Couldn't send · tap to retry", on the photo that failed.
 - **Delete while sending** removes the row and its files.
-- **Sign-out** deletes the rows with the database, and the media cache as today.
+- **Sign-out** waits for the uploader to stop, then deletes the rows with the
+  database, and the media cache as today.
 
 My call: issue #68 asked for ciphertext on disk while waiting. The media cache
 already holds every photo decrypted once it has been seen, and sign-out wipes
@@ -81,10 +83,13 @@ it, so a second encrypted copy would add parts without hiding anything.
 - **Collage (2-3):** one below the other, overlapping at the edges, shifted left
   and right, tilted one or two degrees.
 - **Stack (4+):** the first photo in front, up to three more fanned out behind.
-  Above it, a grid icon and "7 Photos".
+  Above it, a grid icon and "7 Photos". Its badge also shows reactions on the
+  photos behind the front one.
 - **Tap a photo:** full screen on black, opened on that photo, swipe for the
-  rest. The title is who sent it and when.
-- **Tap "7 Photos":** a two-column grid. Select at the top, then Reply and Save.
+  rest, swipe down to close. The title is who sent it and when.
+- **Tap "7 Photos":** a two-column grid. Select at the top, then Reply and Save. With
+  nothing selected, Reply quotes the group and Save takes all of it. Press and
+  hold a photo to react to it, reply to it or save it.
 - The caption is its own bubble below and carries the time and read mark.
 
 ## Checks

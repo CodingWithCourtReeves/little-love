@@ -138,19 +138,28 @@ class _PhotoViewerState extends ConsumerState<PhotoViewer> {
                   physics: _zoomed
                       ? const NeverScrollableScrollPhysics()
                       : null,
-                  onPageChanged: (i) => setState(() => _at = i),
+                  onPageChanged: (i) => setState(() {
+                    _at = i;
+                    // A tap on a video plays it, so nothing there could bring
+                    // a hidden bar back.
+                    if (items[i].isVideo) _barShown = true;
+                  }),
                   itemCount: items.length,
-                  itemBuilder: (_, i) => items[i].isVideo
-                      ? _VideoPage(item: items[i], current: i == _at)
-                      : _PhotoPage(
-                          item: items[i],
-                          onTap: () => setState(() => _barShown = !_barShown),
-                          onZoom: (zoomed) {
-                            if (zoomed != _zoomed) {
-                              setState(() => _zoomed = zoomed);
-                            }
-                          },
-                        ),
+                  itemBuilder: (_, i) => Semantics(
+                    image: !items[i].isVideo,
+                    label: mediaLabel(items, i),
+                    child: items[i].isVideo
+                        ? _VideoPage(item: items[i], current: i == _at)
+                        : _PhotoPage(
+                            item: items[i],
+                            onTap: () => setState(() => _barShown = !_barShown),
+                            onZoom: (zoomed) {
+                              if (zoomed != _zoomed) {
+                                setState(() => _zoomed = zoomed);
+                              }
+                            },
+                          ),
+                  ),
                 ),
               ),
             ),
@@ -354,6 +363,8 @@ class _PhotoPageState extends State<_PhotoPage> {
                     fit: BoxFit.contain,
                     gaplessPlayback: true,
                     filterQuality: FilterQuality.medium,
+                    // The chat's version stays visible underneath.
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
                   ),
               ],
             ),

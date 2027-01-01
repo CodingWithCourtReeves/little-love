@@ -162,6 +162,13 @@ String mediaCountLabel(List<AttachmentDescriptor> items, {bool title = false}) {
   return '${items.length} $word${items.length == 1 ? '' : 's'}';
 }
 
+/// What VoiceOver calls item [i] of a message: "Photo", or "Video 2 of 3" in a
+/// group.
+String mediaLabel(List<AttachmentDescriptor> items, int i) {
+  final what = items[i].isVideo ? 'Video' : 'Photo';
+  return items.length == 1 ? what : '$what ${i + 1} of ${items.length}';
+}
+
 /// Encrypt a thumbnail JPEG into a self-contained wire string:
 /// base64( key[32] || nonce[24] || ciphertext ).
 Future<String> encodeThumb(Uint8List jpeg) async {

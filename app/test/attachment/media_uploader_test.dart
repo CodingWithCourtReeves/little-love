@@ -57,6 +57,9 @@ class _Bucket implements LiveConnection {
   var puts = 0;
   var _next = 0;
 
+  /// Refuses every upload request with this code.
+  String? refusal;
+
   /// False leaves every upload request unanswered.
   var grants = true;
 
@@ -74,6 +77,18 @@ class _Bucket implements LiveConnection {
   void send(Object payload) {
     final f = payload as Map<String, Object?>;
     if (f['kind'] != 'RequestUpload' || !grants) return;
+    if (refusal case final code?) {
+      scheduleMicrotask(
+        () => _frames.add(
+          RoomErrorFrame(
+            code: code,
+            message: '',
+            requestId: f['request_id'] as String,
+          ),
+        ),
+      );
+      return;
+    }
     final key = 'BLOB${_next++}';
     scheduleMicrotask(
       () => _frames.add(
@@ -372,6 +387,90 @@ void main() {
     expect(await up.retry('not-an-upload'), isFalse);
   });
 
+  test('an upload the server will never take fails, and does not hold up the '
+      'next one', () async {
+    bucket.refusal = 'BlobTooLarge';
+    final c = await launch();
+    final up = c.read(mediaUploaderProvider);
+    await up.send(roomId: 'room1', items: [_pick(1)]);
+    await up.idle.timeout(const Duration(seconds: 10));
+    expect(shown(c).single.sendStatus, SendStatus.failed);
+
+    bucket.refusal = null;
+    await up.send(roomId: 'room1', items: [_pick(2)]);
+    await up.idle;
+    expect(await outbox.pending(), hasLength(1));
+  });
+
+  test('an upload turned away for now keeps sending and goes later', () async {
+    bucket.refusal = 'RateLimited';
+    final c = await launch();
+    final up = c.read(mediaUploaderProvider);
+    await up.send(roomId: 'room1', items: [_pick(1)]);
+    await up.idle.timeout(const Duration(seconds: 10));
+    expect(shown(c).single.sendStatus, SendStatus.sending);
+    bucket.refusal = null;
+    await up.kick();
+    expect(await outbox.pending(), hasLength(1));
+  });
+
+  List<File> files() =>
+      dir.listSync(recursive: true).whereType<File>().toList();
+
+  test('deleting a group that has uploaded but not been confirmed removes its '
+      'files too', () async {
+    final c = await launch();
+    final up = c.read(mediaUploaderProvider);
+    await up.send(roomId: 'room1', items: [_pick(1), _pick(2)]);
+    await up.idle;
+    expect(files(), hasLength(4));
+    final m = shown(c).single;
+    await up.cancel(m.id, media: m.media);
+    expect(files(), isEmpty);
+  });
+
+  test(
+    'deleting a group just as the connection drops leaves no file',
+    () async {
+      late ProviderContainer c;
+      late MediaUploader up;
+      bucket.onPut = (_) async {
+        await db.removeUpload(shown(c).single.id);
+        throw const SocketException('gone');
+      };
+      c = await launch();
+      up = c.read(mediaUploaderProvider);
+      await up.send(roomId: 'room1', items: [_pick(1)]);
+      await up.idle;
+      expect(files(), isEmpty);
+    },
+  );
+
+  test('a launch clears files no upload names any more, and keeps the '
+      'rest', () async {
+    bucket.onPut = (_) => throw const SocketException('gone');
+    final first = await launch();
+    final up = first.read(mediaUploaderProvider);
+    await up.send(roomId: 'room1', items: [_pick(1)]);
+    await up.idle;
+    first.dispose();
+    final cache = await attachmentsCacheDir();
+    for (final name in ['local-old.jpg', 'local-old-preview.jpg', 'B.jpg']) {
+      File('${cache.path}/$name').writeAsStringSync('x');
+    }
+    final second = await launch();
+    await second.read(mediaUploaderProvider).restore();
+    await second.read(mediaUploaderProvider).idle;
+    final names = {for (final f in files()) f.uri.pathSegments.last};
+    expect(names.where((n) => n.startsWith('local-old')), isEmpty);
+    expect(names, contains('B.jpg'));
+    expect(
+      names,
+      hasLength(3),
+      reason: 'B, and the waiting photo with its preview',
+    );
+  });
+
   test(
     'deleting a group while it uploads stops it and removes its files',
     () async {
@@ -469,6 +568,7 @@ void main() {
         ],
       );
       expect(result.unreadable, 1);
+      expect(result.sent, 2);
       await up.idle;
       expect((await queued(0) as PhotosContent).items, hasLength(2));
     },

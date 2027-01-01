@@ -16,21 +16,26 @@ class UploadInterrupted implements Exception {
   String toString() => 'UploadInterrupted';
 }
 
-/// The bucket answered, and said no.
+/// The server or the bucket answered, and said no to this file.
 class UploadRefused implements Exception {
-  const UploadRefused(this.status);
-  final int status;
+  const UploadRefused(this.reason);
+  final String reason;
   @override
-  String toString() => 'UploadRefused: HTTP $status';
+  String toString() => 'UploadRefused: $reason';
 }
+
+/// Server error codes that no amount of waiting changes. Anything else (too
+/// many at once, storage down) is worth another try later.
+const _finalRefusals = {'BlobTooLarge', 'UnknownRoom'};
 
 /// Request a presigned PUT for [ciphertext] in [roomId], then upload the raw
 /// bytes to R2. Returns the server-minted `blob_key`. The caller has already
 /// encrypted the bytes (raw ciphertext is uploaded, never base64, to bound
 /// memory; spec §4).
 ///
-/// Throws [UploadInterrupted] when the server or bucket can't be reached, or
-/// when nothing has moved for [stall]; [UploadRefused] on a non-2xx PUT.
+/// Throws [UploadInterrupted] when the server or bucket can't be reached or
+/// isn't taking files right now, or when nothing has moved for [stall];
+/// [UploadRefused] when the server won't take this one, or on a non-2xx PUT.
 /// [onProgress] gets the share handed to the network, 0 to 1.
 Future<String> uploadCiphertext({
   required LiveConnection conn,
@@ -42,10 +47,14 @@ Future<String> uploadCiphertext({
   Duration stall = const Duration(seconds: 60),
 }) async {
   final requestId = const Uuid().v4();
-  final granted = conn.incoming
-      .where((f) => f is UploadGrantedFrame && f.requestId == requestId)
-      .cast<UploadGrantedFrame>()
-      .first
+  final answered = conn.incoming
+      .firstWhere(
+        (f) => switch (f) {
+          UploadGrantedFrame(requestId: final id) => id == requestId,
+          RoomErrorFrame(requestId: final id) => id == requestId,
+          _ => false,
+        },
+      )
       .timeout(timeout);
 
   conn.send(
@@ -58,11 +67,18 @@ Future<String> uploadCiphertext({
 
   final UploadGrantedFrame grant;
   try {
-    grant = await granted;
+    switch (await answered) {
+      case final UploadGrantedFrame granted:
+        grant = granted;
+      case RoomErrorFrame(:final code) when _finalRefusals.contains(code):
+        throw UploadRefused(code);
+      default:
+        throw const UploadInterrupted();
+    }
   } on TimeoutException {
     throw const UploadInterrupted();
   } on StateError {
-    // `first` on a stream that closed: the socket dropped while we waited.
+    // The stream closed: the socket dropped while we waited.
     throw const UploadInterrupted();
   }
 
@@ -90,7 +106,7 @@ Future<String> uploadCiphertext({
       stalled.future,
     ]);
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw UploadRefused(res.statusCode);
+      throw UploadRefused('HTTP ${res.statusCode}');
     }
     return grant.blobKey;
   } on http.ClientException {

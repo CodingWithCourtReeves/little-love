@@ -31,12 +31,13 @@ import 'media_upload.dart';
 import 'staged_attachment.dart';
 import 'thumbnail.dart';
 
-/// Picked items that could not be sent, for telling the user.
-typedef SendMediaResult = ({int unreadable, int tooLarge});
+/// How many picked items are on their way, and how many could not be sent.
+typedef SendMediaResult = ({int sent, int unreadable, int tooLarge});
 
 /// Mirrors the server's MAX_ATTACHMENT_BYTES (server/src/ws.rs). 256 MiB keeps
-/// the ~2x in-memory decrypt peak clear of iOS jetsam.
-const maxAttachmentBytes = 256 * 1024 * 1024;
+/// the ~2x in-memory decrypt peak clear of iOS jetsam. Less the 16 bytes that
+/// encryption adds, since the server counts those.
+const maxAttachmentBytes = 256 * 1024 * 1024 - 16;
 
 /// Sends photos and videos: shows them at once, uploads them when it can, and
 /// hands the finished message to the outbox.
@@ -115,7 +116,9 @@ class MediaUploader {
         reportFault(e, st, context: 'media_stage');
       }
     }
-    if (_stopped) return (unreadable: unreadable, tooLarge: tooLarge);
+    SendMediaResult result({required int sent}) =>
+        (sent: sent, unreadable: unreadable, tooLarge: tooLarge);
+    if (_stopped) return result(sent: 0);
     final me = (await _ref.read(accountProvider.future))?.username;
     if (me == null) throw StateError('no signed-in account');
     final db = await _ref.read(messageDbProvider.future);
@@ -139,7 +142,7 @@ class MediaUploader {
       _ref.read(messageFeedbackProvider).sent();
     }
     unawaited(kick());
-    return (unreadable: unreadable, tooLarge: tooLarge);
+    return result(sent: ready.length);
   }
 
   /// Put back the bubbles of everything still on its way, then carry on
@@ -149,6 +152,7 @@ class MediaUploader {
     if (me == null) return;
     final db = await _ref.read(messageDbProvider.future);
     final outbox = await _ref.read(outboxStoreProvider.future);
+    await _sweep(db);
     for (final upload in await db.uploads()) {
       if (_stopped) return;
       if (_room(upload.roomId) == null) continue;
@@ -185,13 +189,45 @@ class MediaUploader {
     return true;
   }
 
-  /// Forget an upload and its files. The caller removes the bubble.
-  Future<void> cancel(String clientMsgId) async {
+  /// Forget an upload and its files. The caller removes the bubble, and passes
+  /// its [media]: once everything is uploaded there is no row left to name the
+  /// files, while the message may still be waiting to be sent.
+  Future<void> cancel(
+    String clientMsgId, {
+    List<AttachmentDescriptor> media = const [],
+  }) async {
     final db = await _ref.read(messageDbProvider.future);
     final upload = await _find(db, clientMsgId);
-    if (upload == null) return;
-    await db.removeUpload(clientMsgId);
-    await _deleteFiles(upload);
+    if (upload != null) await db.removeUpload(clientMsgId);
+    await _deleteFiles([...?upload?.items, ...media]);
+  }
+
+  /// Delete local files that no upload names any more: the app was closed
+  /// between saving an uploaded photo's row and renaming its file, or while
+  /// copying files in.
+  Future<void> _sweep(MessageDb db) async {
+    // Files being copied in have no row yet.
+    if (_sending.isNotEmpty) return;
+    final dir = await attachmentsCacheDir();
+    if (!dir.existsSync() || _sending.isNotEmpty) return;
+    final files = [
+      for (final f in dir.listSync())
+        if (f is File && f.uri.pathSegments.last.startsWith(localBlobPrefix)) f,
+    ];
+    if (files.isEmpty) return;
+    final wanted = [
+      for (final u in await db.uploads())
+        for (final d in u.items)
+          if (d.isLocal) d.blobKey,
+    ];
+    for (final f in files) {
+      if (wanted.any(f.uri.pathSegments.last.startsWith)) continue;
+      try {
+        await f.delete();
+      } on FileSystemException catch (_) {
+        // The next launch tries again, and sign-out deletes the folder.
+      }
+    }
   }
 
   /// Stop for good (sign-out). Cuts off a transfer in progress, and returns
@@ -224,12 +260,11 @@ class MediaUploader {
   /// couldn't know about files made since. Both the local names it [began] with
   /// and the uploaded ones it has [now].
   Future<void> _discard(MediaUpload began, MediaUpload now) async {
-    await _deleteFiles(began);
-    await _deleteFiles(now);
+    await _deleteFiles([...began.items, ...now.items]);
   }
 
-  Future<void> _deleteFiles(MediaUpload upload) async {
-    for (final d in upload.items) {
+  Future<void> _deleteFiles(List<AttachmentDescriptor> items) async {
+    for (final d in items) {
       await evictCachedAttachment(d);
     }
   }
@@ -291,6 +326,12 @@ class MediaUploader {
         await _process(db, next);
         _backoff = _firstBackoff;
       } on UploadInterrupted {
+        // Deleted while it ran: [cancel] may have been before a preview file
+        // was written.
+        if (!_stopped && await _find(db, next.clientMsgId) == null) {
+          await _deleteFiles(next.items);
+          continue;
+        }
         // No use trying the others now. A reconnect kicks this again; the
         // timer covers a bucket that is unreachable while the server isn't.
         if (_stopped) return;

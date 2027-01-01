@@ -408,7 +408,10 @@ class ConversationPage extends ConsumerStatefulWidget {
   /// Send the staged media. The caption (composer text, may be empty) attaches
   /// to the last item so a multi-pick reads as one captioned run. [replyTo],
   /// when set, quotes an earlier message and attaches to the first item.
-  final Future<void> Function(
+  ///
+  /// Completes with whether any of it is on its way; if not, the caption and
+  /// the quote go back into the composer.
+  final Future<bool> Function(
     List<StagedAttachment> items,
     String caption,
     ReplyRef? replyTo,
@@ -714,11 +717,14 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
   }
 
   /// Whether the message can be quoted in a reply. Real timeline bubbles
-  /// (text/media) are reply-able; call-log rows are not.
-  bool _canReply(Msg m) => !m.isTimelineEvent;
+  /// (text/media) are reply-able; call-log rows are not, and neither is
+  /// anything still on its way (see [Msg.isConfirmed]).
+  bool _canReply(Msg m) => !m.isTimelineEvent && m.isConfirmed;
 
-  /// Whether [m] carries an image/video attachment that can be saved to Photos
-  /// or shared (voice memos and text are excluded).
+  /// Whether reactions are offered on [m]; same limit as [_canReply].
+  bool _canReact(Msg m) => widget.onReact != null && m.isConfirmed;
+
+  /// Whether [m]'s photos are shown as a stack.
   bool _isPile(Msg m) => m.media.length > maxCollagePhotos;
 
   /// Which photo's reactions and widgets a key belongs to. The first keeps the
@@ -728,6 +734,8 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     return photo == 0 ? key : '$key#$photo';
   }
 
+  /// Whether [m] carries photos or videos that can be saved to Photos (voice
+  /// memos and text are excluded).
   bool _isSaveableMedia(Msg m) {
     final a = m.attachment;
     return a != null && (a.mime.startsWith('image/') || a.isVideo);
@@ -1192,27 +1200,18 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
       _stopTyping();
       return;
     }
-    // Staged media takes the composer text as a caption (on the last item) and
-    // flushes through onSendMedia. An empty caption is fine — just send the
-    // media. Text-only sends fall through to onSend below.
+    // Staged media takes the composer text as its caption and flushes through
+    // onSendMedia. An empty caption is fine — just send the media. No need to
+    // be online: it waits in the chat. Text-only sends fall through to onSend
+    // below.
     if (_staged.isNotEmpty) {
-      // Media uploads before it can be queued, so unlike text it can't wait in
-      // the outbox: sending it offline would clear the tray and caption and
-      // then fail. Keep everything staged and say why.
-      if (!ref.read(connectionUpProvider)) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            key: Key('offline-media-snackbar'),
-            content: Text(
-              "You're offline. Your photos and videos will wait here.",
-            ),
-          ),
-        );
-        return;
-      }
       HapticFeedback.lightImpact();
       final items = List<StagedAttachment>.of(_staged);
-      widget.onSendMedia?.call(items, text, _replyDraft);
+      if (widget.onSendMedia case final send?) {
+        unawaited(
+          _sendStaged(send(items, text, _replyDraft), text, _replyDraft),
+        );
+      }
       ref.read(wallpaperDriftProvider.notifier).bump();
       _stagedTray.clear();
       setState(() => _replyDraft = null);
@@ -1229,6 +1228,20 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     _controller.clear();
     unawaited(_drafts.clear());
     _stopTyping();
+  }
+
+  /// Put [caption] and [replyTo] back if [sending] comes to nothing (every file
+  /// unreadable or too large), unless something else has been typed since.
+  Future<void> _sendStaged(
+    Future<bool> sending,
+    String caption,
+    ReplyRef? replyTo,
+  ) async {
+    if (await sending || !mounted) return;
+    if (_controller.text.isNotEmpty || _editingId != null) return;
+    _controller.text = caption;
+    setState(() => _replyDraft ??= replyTo);
+    _saveDraftSoon();
   }
 
   /// Enter edit mode for [m]: prefill the composer with its text (cursor at the
@@ -1423,7 +1436,15 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
 
   /// Long-press a bubble → floating context menu anchored at the press: a
   /// quick-reaction bar (when reactions are enabled) plus Copy/Delete actions.
-  void _showReactionBar(Offset globalPos, Msg m, {int photo = 0}) {
+  ///
+  /// [photo] is the one pressed in a group; [whole] means the group itself was
+  /// (its caption).
+  void _showReactionBar(
+    Offset globalPos,
+    Msg m, {
+    int photo = 0,
+    bool whole = false,
+  }) {
     final mine = m.from == widget.selfUsername;
     final canCopy = _canCopy(m);
     final canReply = _canReply(m);
@@ -1431,7 +1452,8 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     final edit = _editAction(m, mine);
     final delete = _deleteAction(m, mine);
     final deleteForMe = _deleteForMeAction(m);
-    if (widget.onReact == null &&
+    final canReact = _canReact(m);
+    if (!canReact &&
         !canReply &&
         !canCopy &&
         !isMedia &&
@@ -1442,8 +1464,10 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     }
     // On a confirmed message of mine, Delete reaches the partner's phone too;
     // say so now that Delete for Me sits next to it.
-    final unsends =
-        m.sendStatus == SendStatus.sent || m.sendStatus == SendStatus.read;
+    final unsends = m.isConfirmed;
+    final saves = whole || _isPile(m)
+        ? m.media
+        : [?m.media.elementAtOrNull(photo)];
     HapticFeedback.mediumImpact();
     final overlay = Overlay.of(context);
     final entry = OverlayEntry(
@@ -1451,7 +1475,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         anchor: globalPos,
         timestamp: _formatFull(m.ts.toLocal(), use24h: _use24h),
         selected: m.reactionsOn(photo)[widget.selfUsername],
-        showReactions: widget.onReact != null,
+        showReactions: canReact,
         onPick: (emoji) {
           _dismissReactionBar();
           _react(m, emoji, photo: photo);
@@ -1482,11 +1506,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
             ? () {
                 _dismissReactionBar();
                 unawaited(
-                  saveMedia(
-                    context,
-                    ref.read(mediaSaverProvider),
-                    _isPile(m) ? m.media : [m.media[photo]],
-                  ),
+                  saveMedia(context, ref.read(mediaSaverProvider), saves),
                 );
               }
             : null,
@@ -1497,10 +1517,15 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
             : () {
                 _dismissReactionBar();
                 HapticFeedback.mediumImpact();
-                delete();
+                // It may have been sent while the menu was open, and then it
+                // has to be unsent instead of cancelled.
+                final live = m.liveIn(
+                  ref.read(messageStoreProvider(widget.roomId)),
+                );
+                if (live != null) _deleteAction(live, mine)?.call();
               },
-        saveLabel: _isPile(m)
-            ? 'Save ${mediaCountLabel(m.media)}'
+        saveLabel: saves.length > 1
+            ? 'Save ${mediaCountLabel(saves)}'
             : 'Save to Photos',
         // One message, so all of its photos go: say how many.
         deleteLabel: [
@@ -2022,29 +2047,30 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
 
     // A run with a failed or stuck send collapses one caption under one bubble;
     // when the run has failures, tapping that bubble retries all of them.
-    Widget result;
-    if (issue == null) {
-      result = content;
-    } else {
-      final withCaption = Column(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          content,
-          SendIssueCaption(failed: issue.failed),
-        ],
-      );
-      result = widget.onRetry != null && issue.failed
-          ? GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () {
-                for (final id in issue.retryIds) {
-                  widget.onRetry!(id);
-                }
-              },
-              child: withCaption,
-            )
-          : withCaption;
-    }
+    // The same widgets with and without an issue: wrapping the bubble only when
+    // there is one would rebuild it from nothing, and its photos would blink.
+    final retries = widget.onRetry != null && (issue?.failed ?? false);
+    final result = !mine
+        ? content
+        : GestureDetector(
+            behavior: retries
+                ? HitTestBehavior.opaque
+                : HitTestBehavior.deferToChild,
+            onTap: retries
+                ? () {
+                    for (final id in issue!.retryIds) {
+                      widget.onRetry!(id);
+                    }
+                  }
+                : null,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                content,
+                if (issue != null) SendIssueCaption(failed: issue.failed),
+              ],
+            ),
+          );
 
     // Keyed so a jump-to-message (search) can ensureVisible it; pulses a tint
     // while it's the highlighted target.
@@ -2062,10 +2088,10 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     );
     // Swipe a real bubble toward center (own → left, partner's → right) to
     // reply; call-log rows aren't reply-able.
-    if (!_canReply(m)) return container;
+    if (m.isTimelineEvent) return container;
     return _SwipeToReply(
       mine: mine,
-      onReply: () => _startReply(m),
+      onReply: _canReply(m) ? () => _startReply(m) : null,
       child: container,
     );
   }
@@ -2123,10 +2149,12 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     bool mine,
     Widget bubble, {
     int photo = 0,
+    bool whole = false,
     VoidCallback? onTap,
   }) {
     final canLongPress =
-        widget.onReact != null ||
+        _canReact(m) ||
+        _isSaveableMedia(m) ||
         _canReply(m) ||
         _canCopy(m) ||
         _editAction(m, mine) != null ||
@@ -2137,9 +2165,14 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
       behavior: HitTestBehavior.deferToChild,
       onTap: onTap,
       onLongPressStart: canLongPress
-          ? (d) => _showReactionBar(d.globalPosition, m, photo: photo)
+          ? (d) => _showReactionBar(
+              d.globalPosition,
+              m,
+              photo: photo,
+              whole: whole,
+            )
           : null,
-      onDoubleTap: widget.onReact != null
+      onDoubleTap: _canReact(m)
           ? () => _react(m, quickReactions.first, photo: photo)
           : null,
       child: bubble,
@@ -2242,12 +2275,17 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
             time: clockTime(m.ts.toLocal(), use24h: _use24h),
             mark: marker == null ? null : _statusMark(marker),
           );
-    // A failed one leaves the tap to the run's retry.
-    VoidCallback? open(int i) =>
-        widget.onRetry != null && m.sendStatus == SendStatus.failed
-        ? null
-        : () => widget.onOpenMedia?.call(m, i);
+    // A failed one is sent again instead. The caption under the run retries
+    // everything in it; this is just the one that was tapped.
+    VoidCallback open(int i) => () {
+      if (widget.onRetry != null && m.sendStatus == SendStatus.failed) {
+        widget.onRetry!(m.clientMsgId ?? m.id);
+      } else {
+        widget.onOpenMedia?.call(m, i);
+      }
+    };
     Widget tile(int i, Size size, {bool pile = false}) => PhotoTile(
+      label: pile ? mediaCountLabel(items, title: true) : mediaLabel(items, i),
       key: Key('photo-${_photoKey(m, i)}'),
       item: items[i],
       size: size,
@@ -2297,13 +2335,11 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
           );
           // Inside the row's own swipe, and wins over it: a swipe on a photo
           // replies to that photo.
-          return _canReply(m)
-              ? _SwipeToReply(
-                  mine: mine,
-                  onReply: () => _startReply(m, photo: i),
-                  child: photo,
-                )
-              : photo;
+          return _SwipeToReply(
+            mine: mine,
+            onReply: _canReply(m) ? () => _startReply(m, photo: i) : null,
+            child: photo,
+          );
         },
       );
     } else {
@@ -2347,6 +2383,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
             _bubbleGestures(
               m,
               mine,
+              whole: true,
               _textBubble(
                 m,
                 mine,
@@ -2371,6 +2408,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         onReact: widget.onReact == null
             ? null
             : (msg, photo, emoji) => _react(msg, emoji, photo: photo),
+        onRetry: widget.onRetry,
       ),
     );
     if (photo == null || !mounted) return;
@@ -3718,7 +3756,10 @@ class _SwipeToReply extends StatefulWidget {
   });
 
   final bool mine;
-  final VoidCallback onReply;
+
+  /// Null switches the swipe off without changing the widgets below, which
+  /// would lose their state (and make a photo blink) when it is switched on.
+  final VoidCallback? onReply;
   final Widget child;
 
   @override
@@ -3747,7 +3788,7 @@ class _SwipeToReplyState extends State<_SwipeToReply> {
   }
 
   void _end(DragEndDetails _) {
-    if (_armed) widget.onReply();
+    if (_armed) widget.onReply?.call();
     setState(() {
       _dx = 0;
       _armed = false;
@@ -3774,8 +3815,8 @@ class _SwipeToReplyState extends State<_SwipeToReply> {
         ),
         GestureDetector(
           behavior: HitTestBehavior.translucent,
-          onHorizontalDragUpdate: _update,
-          onHorizontalDragEnd: _end,
+          onHorizontalDragUpdate: widget.onReply == null ? null : _update,
+          onHorizontalDragEnd: widget.onReply == null ? null : _end,
           child: AnimatedContainer(
             // Snap back smoothly on release (_dx → 0); track the finger live.
             duration: _dx == 0

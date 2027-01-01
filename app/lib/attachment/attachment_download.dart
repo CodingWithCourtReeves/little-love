@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
@@ -96,17 +97,21 @@ final _fetching = <String, Future<File>>{};
 /// Fetch + decrypt the full file for [descriptor], returning a local plaintext
 /// file. Cached by `blob_key` (plus a real extension) under app-support so
 /// re-opening is instant. The content key/nonce come from the (already-
-/// decrypted) descriptor; the server never sees them.
+/// decrypted) descriptor; the server never sees them. Gives up with a
+/// [TimeoutException] when nothing has arrived for [stall]: a request cut off
+/// by changing networks can otherwise hang for good, and everyone waiting for
+/// this photo with it.
 Future<File> fetchAndDecrypt({
   required LiveConnection conn,
   required AttachmentDescriptor descriptor,
   http.Client? httpClient,
   Duration timeout = const Duration(seconds: 60),
+  Duration stall = const Duration(seconds: 30),
 }) {
   final key = descriptor.blobKey;
   // A block body: returning what `remove` returns would make this future wait
   // for itself.
-  return _fetching[key] ??= _fetch(conn, descriptor, httpClient, timeout)
+  return _fetching[key] ??= _fetch(conn, descriptor, httpClient, timeout, stall)
       .whenComplete(() {
         _fetching.remove(key);
       });
@@ -117,6 +122,7 @@ Future<File> _fetch(
   AttachmentDescriptor descriptor,
   http.Client? httpClient,
   Duration timeout,
+  Duration stall,
 ) async {
   final cached = await cachedMediaFile(descriptor);
   if (await cached.exists()) return cached;
@@ -133,14 +139,16 @@ Future<File> _fetch(
 
   final client = httpClient ?? http.Client();
   try {
-    final res = await client.get(Uri.parse(grant.url));
+    final res = await client
+        .send(http.Request('GET', Uri.parse(grant.url)))
+        .timeout(stall);
     if (res.statusCode != 200) {
       throw http.ClientException('R2 GET failed: HTTP ${res.statusCode}');
     }
     final plain = await decryptFileBytes(
       key: base64ToBytes(descriptor.contentKeyB64),
       nonce: base64ToBytes(descriptor.nonceB64),
-      ciphertext: res.bodyBytes,
+      ciphertext: await http.ByteStream(res.stream.timeout(stall)).toBytes(),
     );
     // Write atomically: temp then rename, so a crash mid-write can't leave a
     // truncated file masquerading as a complete cache hit.

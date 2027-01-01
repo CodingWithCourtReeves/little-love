@@ -28,6 +28,7 @@ class PhotoGridPage extends ConsumerStatefulWidget {
     required this.selfUsername,
     required this.onOpen,
     this.onReact,
+    this.onRetry,
   });
 
   final String roomId;
@@ -41,12 +42,16 @@ class PhotoGridPage extends ConsumerStatefulWidget {
   /// Sets or takes back my reaction on a photo. Null hides reactions.
   final void Function(Msg msg, int photo, String emoji)? onReact;
 
+  /// Sends a failed group again, by its local id. Null opens the photo instead.
+  final void Function(String clientMsgId)? onRetry;
+
   static Route<int> route({
     required String roomId,
     required Msg msg,
     required String selfUsername,
     required OpenMediaCallback onOpen,
     void Function(Msg msg, int photo, String emoji)? onReact,
+    void Function(String clientMsgId)? onRetry,
   }) => MaterialPageRoute<int>(
     builder: (_) => PhotoGridPage(
       roomId: roomId,
@@ -54,6 +59,7 @@ class PhotoGridPage extends ConsumerStatefulWidget {
       selfUsername: selfUsername,
       onOpen: onOpen,
       onReact: onReact,
+      onRetry: onRetry,
     ),
   );
 
@@ -84,14 +90,33 @@ class _PhotoGridPageState extends ConsumerState<PhotoGridPage> {
     setState(() => _selected!.remove(i) || _selected!.add(i));
   }
 
-  Future<void> _save(List<AttachmentDescriptor> items) async {
+  /// Save these of [items]. If it stops partway, the rest stay selected, so
+  /// trying again doesn't save the first ones twice.
+  Future<void> _save(List<AttachmentDescriptor> items, List<int> which) async {
     setState(() => _saving = true);
-    await saveMedia(context, ref.read(mediaSaverProvider), items);
+    final saved = await saveMedia(context, ref.read(mediaSaverProvider), [
+      for (final i in which) items[i],
+    ]);
     if (!mounted) return;
     setState(() {
       _saving = false;
-      _selected = null;
+      if (saved == which.length) {
+        _selected = null;
+      } else if (saved > 0 || _selected != null) {
+        _selected = which.skip(saved).toSet();
+      }
     });
+  }
+
+  void _open(Msg m, int i) {
+    final onRetry = widget.onRetry;
+    if (onRetry != null &&
+        m.sendStatus == SendStatus.failed &&
+        m.media[i].isLocal) {
+      onRetry(m.clientMsgId ?? m.id);
+    } else {
+      widget.onOpen(m, i);
+    }
   }
 
   void _reply(int photo) => Navigator.of(context).pop(photo);
@@ -105,7 +130,7 @@ class _PhotoGridPageState extends ConsumerState<PhotoGridPage> {
         anchor: at,
         timestamp: _when(ts),
         selected: m.reactionsOn(i)[widget.selfUsername],
-        showReactions: onReact != null,
+        showReactions: onReact != null && m.isConfirmed,
         onPick: (emoji) {
           _closeMenu();
           onReact?.call(m, i, emoji);
@@ -115,13 +140,15 @@ class _PhotoGridPageState extends ConsumerState<PhotoGridPage> {
           final emoji = await pickEmoji(context);
           if (emoji != null && mounted) onReact?.call(m, i, emoji);
         },
-        onReply: () {
-          _closeMenu();
-          _reply(i);
-        },
+        onReply: m.isConfirmed
+            ? () {
+                _closeMenu();
+                _reply(i);
+              }
+            : null,
         onSaveMedia: () {
           _closeMenu();
-          unawaited(_save([m.media[i]]));
+          unawaited(_save(m.media, [i]));
         },
         onDismiss: _closeMenu,
       ),
@@ -181,12 +208,11 @@ class _PhotoGridPageState extends ConsumerState<PhotoGridPage> {
             itemBuilder: (_, i) => _GridPhoto(
               key: Key('grid-photo-$i'),
               item: items[i],
+              label: mediaLabel(items, i),
               sendStatus: m.sendStatus,
               badge: _badge(m, i),
               selected: selected?.contains(i),
-              onTap: selected == null
-                  ? () => widget.onOpen(m, i)
-                  : () => _toggle(i),
+              onTap: selected == null ? () => _open(m, i) : () => _toggle(i),
               onHold: selected == null ? (at) => _showMenu(at, m, i) : null,
             ),
           ),
@@ -196,33 +222,38 @@ class _PhotoGridPageState extends ConsumerState<PhotoGridPage> {
             bottom: 12 + MediaQuery.paddingOf(context).bottom,
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              spacing: 12,
               children: [
-                _PillButton(
-                  key: const Key('grid-reply'),
-                  icon: Icons.reply,
-                  label: 'Reply',
-                  // A reply quotes one photo, or the group.
-                  onTap: picked.length > 1
-                      ? null
-                      : () => _reply(picked.firstOrNull ?? 0),
+                Flexible(
+                  child: _PillButton(
+                    key: const Key('grid-reply'),
+                    icon: Icons.reply,
+                    label: 'Reply',
+                    // A reply quotes one photo, or the group.
+                    onTap: picked.length > 1 || !m.isConfirmed
+                        ? null
+                        : () => _reply(picked.firstOrNull ?? 0),
+                  ),
                 ),
-                _PillButton(
-                  key: const Key('grid-save'),
-                  icon: Icons.download_rounded,
-                  label: selected == null
-                      ? 'Save all'
-                      : picked.isEmpty
-                      ? 'Save'
-                      : 'Save ${picked.length}',
-                  busy: _saving,
-                  onTap: _saving || (selected != null && picked.isEmpty)
-                      ? null
-                      : () => unawaited(
-                          _save([
-                            for (final (i, d) in items.indexed)
-                              if (selected == null || picked.contains(i)) d,
-                          ]),
-                        ),
+                Flexible(
+                  child: _PillButton(
+                    key: const Key('grid-save'),
+                    icon: Icons.download_rounded,
+                    label: selected == null
+                        ? 'Save all'
+                        : picked.isEmpty
+                        ? 'Save'
+                        : 'Save ${picked.length}',
+                    busy: _saving,
+                    onTap: _saving || (selected != null && picked.isEmpty)
+                        ? null
+                        : () => unawaited(
+                            _save(items, [
+                              for (var i = 0; i < items.length; i++)
+                                if (selected == null || picked.contains(i)) i,
+                            ]),
+                          ),
+                  ),
                 ),
               ],
             ),
@@ -261,6 +292,7 @@ class _GridPhoto extends StatelessWidget {
   const _GridPhoto({
     super.key,
     required this.item,
+    required this.label,
     required this.sendStatus,
     required this.badge,
     required this.selected,
@@ -269,6 +301,7 @@ class _GridPhoto extends StatelessWidget {
   });
 
   final AttachmentDescriptor item;
+  final String label;
   final SendStatus sendStatus;
   final Widget? badge;
 
@@ -291,11 +324,10 @@ class _GridPhoto extends StatelessWidget {
             clipBehavior: Clip.none,
             children: [
               Semantics(
-                image: true,
-                label: item.isVideo ? 'Video' : 'Photo',
                 selected: selected,
                 child: PhotoTile(
                   item: item,
+                  label: label,
                   sendStatus: sendStatus,
                   size: PhotoTile.sizeOf(
                     item,
@@ -357,11 +389,12 @@ class _PillButton extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
-        child: SizedBox(
-          height: 46,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 46),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 18),
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 4),
             child: Row(
+              mainAxisSize: MainAxisSize.min,
               children: [
                 busy
                     ? SizedBox.square(
@@ -373,12 +406,16 @@ class _PillButton extends StatelessWidget {
                       )
                     : Icon(icon, size: 20, color: color),
                 const SizedBox(width: 8),
-                Text(
-                  label,
-                  style: TextStyle(
-                    color: color,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: color,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ],

@@ -76,6 +76,7 @@ mod tests {
             message: "".into(),
             room_id: None,
             client_msg_id: None,
+            request_id: None,
         }
     }
 

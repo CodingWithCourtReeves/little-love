@@ -22,8 +22,10 @@ class StagedMediaStrip extends StatelessWidget {
   /// Takes the item at this index out of the send.
   final void Function(int index) onRemove;
 
-  /// Height of every preview; the width follows the picture's shape.
-  static const double previewHeight = 140;
+  /// Height of every preview; the width follows the picture's shape. Smaller on
+  /// a phone held sideways, where the keyboard leaves little room.
+  static double previewHeight(BuildContext context) =>
+      MediaQuery.sizeOf(context).height < 500 ? 64 : 140;
 
   /// The gap around the previews. The message box's corner radius (22) less
   /// this is the previews' own radius, so the two curves run parallel.
@@ -36,7 +38,7 @@ class StagedMediaStrip extends StatelessWidget {
       children: [
         SizedBox(
           key: const Key('staging-tray'),
-          height: previewHeight + _inset * 2,
+          height: previewHeight(context) + _inset * 2,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.all(_inset),
@@ -110,9 +112,9 @@ class _StagedPreviewState extends State<_StagedPreview> {
                 FutureBuilder<Uint8List?>(
                   future: _poster,
                   builder: (_, snap) => snap.data == null
-                      ? const SizedBox(
+                      ? SizedBox(
                           width: 80,
-                          height: StagedMediaStrip.previewHeight,
+                          height: StagedMediaStrip.previewHeight(context),
                         )
                       : _picture(snap.data!),
                 )
@@ -164,7 +166,7 @@ class _StagedPreviewState extends State<_StagedPreview> {
   /// draw previews, enough for iOS to kill the app on a 3 GB iPhone.
   Widget _picture(Uint8List bytes) => Image.memory(
     bytes,
-    height: StagedMediaStrip.previewHeight,
+    height: StagedMediaStrip.previewHeight(context),
     fit: BoxFit.cover,
     cacheHeight: 420,
     gaplessPlayback: true,

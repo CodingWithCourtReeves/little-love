@@ -18,6 +18,7 @@ class PhotoTile extends StatelessWidget {
     required this.item,
     required this.size,
     required this.sendStatus,
+    required this.label,
     List<AttachmentDescriptor>? sending,
     this.meta,
   }) : sending = sending ?? const [];
@@ -25,6 +26,9 @@ class PhotoTile extends StatelessWidget {
   final AttachmentDescriptor item;
   final Size size;
   final SendStatus sendStatus;
+
+  /// What VoiceOver calls it.
+  final String label;
 
   /// What the progress on this tile stands for: a whole stack on its front
   /// photo. Empty means just [item].
@@ -53,23 +57,27 @@ class PhotoTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final covers = sending.isEmpty ? [item] : sending;
-    return SizedBox.fromSize(
-      size: size,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(radius),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            ChatPhoto(item),
-            if (item.isVideo) const Center(child: PlayBadge()),
-            if (covers.any((d) => d.isLocal))
-              switch (sendStatus) {
-                SendStatus.sending => _UploadRing(covers),
-                SendStatus.failed => const _NotSent(),
-                SendStatus.sent || SendStatus.read => const SizedBox.shrink(),
-              },
-            if (meta != null) Positioned(right: 8, bottom: 8, child: meta!),
-          ],
+    return Semantics(
+      image: true,
+      label: label,
+      child: SizedBox.fromSize(
+        size: size,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(radius),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              ChatPhoto(item),
+              if (item.isVideo) const Center(child: PlayBadge()),
+              if (covers.any((d) => d.isLocal))
+                switch (sendStatus) {
+                  SendStatus.sending => _UploadRing(covers),
+                  SendStatus.failed => const _NotSent(),
+                  SendStatus.sent || SendStatus.read => const SizedBox.shrink(),
+                },
+              if (meta != null) Positioned(right: 8, bottom: 8, child: meta!),
+            ],
+          ),
         ),
       ),
     );

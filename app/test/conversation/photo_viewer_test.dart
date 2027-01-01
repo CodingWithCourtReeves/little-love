@@ -137,6 +137,42 @@ void main() {
     expect(opacity(), 1);
   });
 
+  testWidgets('a hidden bar comes back on a video, which has no tap to spare '
+      'for it', (tester) async {
+    final video = AttachmentDescriptor(
+      blobKey: 'clip',
+      contentKeyB64: '',
+      nonceB64: '',
+      mime: 'video/mp4',
+      filename: '',
+      size: 1,
+      width: 900,
+      height: 1200,
+      durationMs: null,
+      thumbB64: '',
+    );
+    final m = Msg(
+      id: 'g1',
+      from: 'kaitlyn',
+      to: 'r1',
+      body: '',
+      ts: DateTime(2026, 6, 13, 10, 5),
+      attachment: _photo(0),
+      album: [_photo(0), video],
+    );
+    await _open(tester, m);
+    await tester.tap(find.byType(PageView));
+    await _settle(tester);
+    await tester.fling(find.byType(PhotoViewer), const Offset(-300, 0), 1500);
+    await _settle(tester);
+    expect(
+      tester
+          .widget<AnimatedOpacity>(find.byKey(const Key('viewer-bar')))
+          .opacity,
+      1,
+    );
+  });
+
   testWidgets('closes when the message is unsent', (tester) async {
     final (c, _) = await _open(tester, _msg(3));
     c

@@ -7,6 +7,7 @@ import 'package:littlelove/conversation/conversation_page.dart';
 import 'package:littlelove/conversation/message_store.dart';
 import 'package:littlelove/conversation/photo_grid_page.dart';
 import 'package:littlelove/conversation/reply_ref.dart';
+import 'package:littlelove/conversation/save_media.dart';
 import 'package:littlelove/identity/account_local.dart';
 import 'package:littlelove/identity/providers.dart';
 import 'package:littlelove/inbox/room.dart';
@@ -71,6 +72,18 @@ Msg _group(
   );
 }
 
+/// A failed photo on its own, [minutes] after the group's time.
+Msg _failed(String id, int minutes) => Msg(
+  id: id,
+  clientMsgId: id,
+  from: 'me',
+  to: 'r1',
+  body: '',
+  ts: DateTime(2026, 6, 13, 10, minutes),
+  sendStatus: SendStatus.failed,
+  attachment: _photo('local-$id', width: 1200, height: 700),
+);
+
 typedef _Calls = ({
   List<(String, String, int)> reactions,
   List<(String, int)> opened,
@@ -78,7 +91,11 @@ typedef _Calls = ({
   List<(String, ReplyRef?)> sent,
 });
 
-Future<(ProviderContainer, _Calls)> _open(WidgetTester tester, Msg m) async {
+Future<(ProviderContainer, _Calls)> _open(
+  WidgetTester tester,
+  Msg m, {
+  List<String>? saved,
+}) async {
   // A phone's shape: three tall photos don't fit the default 800x600.
   tester.view
     ..physicalSize = const Size(402, 874)
@@ -96,6 +113,7 @@ Future<(ProviderContainer, _Calls)> _open(WidgetTester tester, Msg m) async {
       ),
       hermeticReadStateStore(),
       connectionUpProvider.overrideWithValue(true),
+      mediaSaverProvider.overrideWithValue((d) async => saved?.add(d.blobKey)),
     ],
   );
   addTearDown(c.dispose);
@@ -138,6 +156,78 @@ Future<void> _settle(WidgetTester tester) async {
 }
 
 void main() {
+  for (final status in [SendStatus.sending, SendStatus.failed]) {
+    testWidgets('no reacting or replying before the server has it '
+        '(${status.name}): the other phone could not match it', (tester) async {
+      final (_, calls) = await _open(
+        tester,
+        _group(3, sendStatus: status, local: {0, 1, 2}),
+      );
+      await tester.tap(_photoAt(2));
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.tap(_photoAt(2));
+      await _settle(tester);
+      expect(calls.reactions, isEmpty);
+      await tester.drag(_photoAt(2), const Offset(-90, 0));
+      await _settle(tester);
+      expect(find.byKey(const Key('reply-cancel')), findsNothing);
+      await tester.longPress(_photoAt(2));
+      await _settle(tester);
+      expect(find.byKey(const Key('action-reply')), findsNothing);
+      expect(find.text('👍'), findsNothing);
+    });
+  }
+
+  testWidgets('a tap on any failed photo sends that one again', (tester) async {
+    final (c, calls) = await _open(tester, _failed('f1', 5));
+    c.read(messageStoreProvider('r1').notifier).add(_failed('f2', 6));
+    await _settle(tester);
+    await tester.tap(find.byKey(const Key('photo-f1')));
+    await _settle(tester);
+    expect(calls.retried, ['f1']);
+    expect(calls.opened, isEmpty);
+  });
+
+  testWidgets('a photo keeps its place in the tree when its send fails, so it '
+      'does not blink', (tester) async {
+    final (c, _) = await _open(
+      tester,
+      _group(3, sendStatus: SendStatus.sending, local: {0, 1, 2}),
+    );
+    final before = tester.element(_photoAt(1));
+    c
+        .read(messageStoreProvider('r1').notifier)
+        .updateStatus('g1', SendStatus.failed);
+    await _settle(tester);
+    expect(tester.element(_photoAt(1)), same(before));
+    c
+        .read(messageStoreProvider('r1').notifier)
+        .updateStatus('g1', SendStatus.sent);
+    await _settle(tester);
+    expect(tester.element(_photoAt(1)), same(before));
+  });
+
+  testWidgets("saving from the caption's menu saves every photo", (
+    tester,
+  ) async {
+    final saved = <String>[];
+    await _open(tester, _group(3, caption: 'the lake'), saved: saved);
+    await tester.longPress(find.text('the lake'));
+    await _settle(tester);
+    await tester.tap(find.text('Save 3 photos'));
+    await tester.pump();
+    await tester.pump();
+    expect(saved, ['blob-0', 'blob-1', 'blob-2']);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('each photo says which one it is', (tester) async {
+    final semantics = tester.ensureSemantics();
+    await _open(tester, _group(3));
+    expect(find.bySemanticsLabel(RegExp('Photo 2 of 3')), findsOneWidget);
+    semantics.dispose();
+  });
+
   group('two or three photos', () {
     for (final from in ['me', 'kaitlyn']) {
       testWidgets('overlap in a loose column, newest on top ($from)', (

@@ -90,6 +90,32 @@ void main() {
     },
   );
 
+  test('a download that stops moving gives up, so it can be tried '
+      'again', () async {
+    final hangs = MockClient.streaming(
+      (_, _) async => http.StreamedResponse(
+        // Some of it, then silence.
+        StreamController<List<int>>(onListen: () {}).stream,
+        200,
+      ),
+    );
+    await expectLater(
+      fetchAndDecrypt(
+        conn: _Conn(),
+        descriptor: photo,
+        httpClient: hangs,
+        stall: const Duration(milliseconds: 50),
+      ),
+      throwsA(isA<TimeoutException>()),
+    );
+    final file = await fetchAndDecrypt(
+      conn: _Conn(),
+      descriptor: photo,
+      httpClient: MockClient((_) async => http.Response.bytes(ciphertext, 200)),
+    );
+    expect(await file.readAsString(), 'hi');
+  });
+
   test('a failed download can be tried again', () async {
     var gets = 0;
     final client = MockClient(

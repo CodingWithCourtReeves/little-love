@@ -733,7 +733,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   /// Send the composer's staged media as one message (see [MediaUploader]).
-  Future<void> _sendStaged(
+  Future<bool> _sendStaged(
     WidgetRef ref,
     Room room,
     BuildContext context,
@@ -742,6 +742,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     ReplyRef? replyTo,
   ]) async {
     String? problem;
+    var sent = false;
     try {
       final result = await ref
           .read(mediaUploaderProvider)
@@ -751,6 +752,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             caption: caption,
             replyTo: replyTo,
           );
+      sent = result.sent > 0;
       if (result.tooLarge > 0) {
         problem = 'That file is too large (max 256 MB).';
       } else if (result.unreadable > 0) {
@@ -762,10 +764,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       reportFault(e, st, context: 'media_send');
       problem = "Couldn't send those photos.";
     }
-    if (problem == null || !context.mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(problem)));
+    if (problem != null && context.mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(problem)));
+    }
+    return sent;
   }
 
   String _mimeFor(String name, String? hint) {
@@ -924,10 +928,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// outbox row — the server never durably stored it, so nothing replays it.
   /// (Any already-uploaded blob is left orphaned in the store; harmless.)
   Future<void> _cancelSend(WidgetRef ref, Room room, String clientMsgId) async {
+    final media = [
+      for (final m in ref.read(messageStoreProvider(room.roomId)))
+        if (m.id == clientMsgId) ...m.media,
+    ];
     ref.read(messageStoreProvider(room.roomId).notifier).remove(clientMsgId);
     try {
       // First, so an upload finishing right now can't queue it afterwards.
-      await ref.read(mediaUploaderProvider).cancel(clientMsgId);
+      await ref.read(mediaUploaderProvider).cancel(clientMsgId, media: media);
       final store = await ref.read(outboxStoreProvider.future);
       await store.remove(clientMsgId);
     } catch (e) {

@@ -23,29 +23,38 @@ final mediaSaverProvider = Provider<MediaSaver>(
   },
 );
 
-/// Save [items] and say how it went. Stops at the first that fails.
-Future<void> saveMedia(
+/// Save [items] in order and say how it went. Stops at the first that fails.
+/// Returns how many were saved, so trying again can start after those: a photo
+/// saved twice is in the library twice.
+Future<int> saveMedia(
   BuildContext context,
   MediaSaver save,
   List<AttachmentDescriptor> items,
 ) async {
+  var saved = 0;
   try {
     for (final item in items) {
       await save(item);
+      saved++;
     }
-    if (!context.mounted) return;
-    showLoveToast(context, 'Saved to Photos', icon: Icons.check);
+    if (context.mounted) {
+      showLoveToast(context, 'Saved to Photos', icon: Icons.check);
+    }
   } catch (e) {
-    if (!context.mounted) return;
+    if (!context.mounted) return saved;
     final denied = e is GalException && e.type == GalExceptionType.accessDenied;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
           denied
-              ? 'Allow Little Love to add photos in iOS Settings, then try again.'
+              ? 'Allow Little Love to add photos in iOS Settings, then try '
+                    'again.'
+              : saved > 0
+              ? "Saved $saved of ${items.length}. Couldn't save the rest."
               : "Couldn't save to Photos.",
         ),
       ),
     );
   }
+  return saved;
 }

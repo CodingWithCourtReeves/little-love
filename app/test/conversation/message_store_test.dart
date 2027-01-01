@@ -289,6 +289,30 @@ void main() {
     expect(container.read(messageStoreProvider('r1')), isEmpty);
   });
 
+  test('setAll given the rows already shown keeps one of each, a send still on '
+      'its way included', () {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final store = c.read(messageStoreProvider('room1').notifier)
+      ..add(_msg('m1', 'one'))
+      ..add(
+        Msg(
+          id: 'c1',
+          clientMsgId: 'c1',
+          from: 'me',
+          to: 'room1',
+          body: 'waiting',
+          ts: DateTime.utc(2027),
+          sendStatus: SendStatus.sending,
+        ),
+      );
+    store.setAll([...c.read(messageStoreProvider('room1'))]);
+    expect(c.read(messageStoreProvider('room1')).map((m) => m.id), [
+      'm1',
+      'c1',
+    ]);
+  });
+
   test('setAll filters out tombstoned ids', () {
     final container = ProviderContainer();
     addTearDown(container.dispose);

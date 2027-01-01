@@ -273,6 +273,7 @@ sealed class RoomServerFrame {
           message: (json['message'] as String?) ?? '',
           roomId: json['room_id'] as String?,
           clientMsgId: json['client_msg_id'] as String?,
+          requestId: json['request_id'] as String?,
         );
       default:
         throw FormatException('unknown room server frame kind: $kind');
@@ -402,6 +403,7 @@ class RoomErrorFrame extends RoomServerFrame {
     required this.message,
     this.roomId,
     this.clientMsgId,
+    this.requestId,
   });
   final String code;
   final String message;
@@ -414,6 +416,10 @@ class RoomErrorFrame extends RoomServerFrame {
   /// The [SendFrame.clientMsgId] of the send this refuses. Null for an error
   /// about anything else, and from a server that predates the field.
   final String? clientMsgId;
+
+  /// The [RequestUploadFrame.requestId] of the upload this refuses. Null for an
+  /// error about anything else, and from a server that predates the field.
+  final String? requestId;
 }
 
 /// Relayed presence: [from] is composing (or stopped) in [roomId]. Transient —

@@ -138,9 +138,10 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   /// after [messages]: they are restored from the outbox at launch, which can
   /// finish before the history loads.
   void setAll(List<Msg> messages) {
+    final given = {for (final m in messages) m.id};
     final pending = [
       for (final m in state)
-        if (m.clientMsgId == m.id) m,
+        if (m.clientMsgId == m.id && !given.contains(m.id)) m,
     ];
     state = List.unmodifiable([
       ...messages.where(

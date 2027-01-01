@@ -118,6 +118,17 @@ void main() {
     return file is FileImage ? file.file.uri.pathSegments.last : null;
   }
 
+  testWidgets('a picture seen before whose file is gone is downloaded again '
+      '(signing out and back in)', (tester) async {
+    final d = _d('wiped');
+    cache(d);
+    await show(tester, d, done: () => shownFile(tester) == 'wiped.jpg');
+    await tester.pumpWidget(const SizedBox());
+    Directory('${dir.path}/attachments').deleteSync(recursive: true);
+    await show(tester, d, done: () => conn.asked.contains('wiped'));
+    await hangUp(tester);
+  });
+
   testWidgets('shows what is on the phone with no connection', (tester) async {
     final d = _d('full', preview: 'small');
     cache(d.previewFile!);

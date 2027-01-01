@@ -101,6 +101,7 @@ void main() {
     void Function(String id, String text)? onEdit,
     List<StagedAttachment> pick = const [],
     List<String>? sentMedia,
+    bool mediaSends = true,
   }) async {
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -116,6 +117,7 @@ void main() {
             onPickMedia: () async => pick,
             onSendMedia: (items, caption, _) async {
               sentMedia?.add('${items.length}:$caption');
+              return mediaSends;
             },
           ),
         ),
@@ -452,8 +454,9 @@ void main() {
     expect(composerText(tester), 'keep me');
   });
 
-  testWidgets('sending staged media while offline keeps the tray and caption '
-      'and says why, instead of silently dropping them', (tester) async {
+  testWidgets('staged media sends while offline too: it waits in the chat', (
+    tester,
+  ) async {
     final db = await freshDb();
     final c = containerFor(db, online: false);
     final sent = <String>[];
@@ -463,12 +466,31 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('composer')), 'look!');
     await tester.tap(find.byKey(const Key('composer-send')));
-    await tester.pump();
+    await tester.pumpAndSettle();
 
-    expect(sent, isEmpty);
-    expect(find.byKey(const Key('staging-tray')), findsOneWidget);
+    expect(sent, ['1:look!']);
+    expect(find.byKey(const Key('staging-tray')), findsNothing);
+  });
+
+  testWidgets('when none of the staged media could be sent, the caption comes '
+      'back', (tester) async {
+    final db = await freshDb();
+    final c = containerFor(db);
+    await openRoom(
+      tester,
+      c,
+      pick: [_video('broken.mp4')],
+      sentMedia: [],
+      mediaSends: false,
+    );
+
+    await tester.tap(find.byKey(const Key('composer-attach')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('composer')), 'look!');
+    await tester.tap(find.byKey(const Key('composer-send')));
+    await tester.pumpAndSettle();
+
     expect(composerText(tester), 'look!');
-    expect(find.byKey(const Key('offline-media-snackbar')), findsOneWidget);
     await tester.pump(DraftAutosave.defaultDelay * 2);
     expect((await db.draftFor('r1'))!.text, 'look!');
   });

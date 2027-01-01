@@ -384,6 +384,10 @@ pub enum RoomServerFrame {
         /// that message as failed. Absent for every other error.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_msg_id: Option<Uuid>,
+        /// The `request_id` of the `RequestUpload` this refuses, so the app can
+        /// tell which upload to give up on. Absent for every other error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<Uuid>,
     },
 }
 
@@ -788,6 +792,7 @@ mod tests {
             message: String::new(),
             room_id: None,
             client_msg_id: None,
+            request_id: None,
         };
         let s = serde_json::to_string(&f).unwrap();
         assert!(!s.contains("room_id"), "{s}");
@@ -801,6 +806,7 @@ mod tests {
             message: String::new(),
             room_id: Some("01J".into()),
             client_msg_id: None,
+            request_id: None,
         };
         let s = serde_json::to_string(&f).unwrap();
         assert!(s.contains(r#""code":"PartnerChatLocked""#), "{s}");
@@ -815,6 +821,7 @@ mod tests {
             message: String::new(),
             room_id: None,
             client_msg_id: Some(id),
+            request_id: None,
         };
         let s = serde_json::to_string(&f).unwrap();
         assert_eq!(
@@ -862,6 +869,7 @@ mod tests {
             message: "".into(),
             room_id: None,
             client_msg_id: None,
+            request_id: None,
         };
         let s = serde_json::to_string(&f).unwrap();
         assert!(s.contains(r#""kind":"Error""#));

@@ -342,7 +342,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                             .await;
                     } else {
                         warn!(username = %me.username, "upload rate limit hit");
-                        send_error(&tx, error_codes::RATE_LIMITED, "");
+                        send_upload_error(&tx, error_codes::RATE_LIMITED, request_id);
                     }
                 }
                 Ok(RoomClientFrame::RequestDownload { blob_key }) => {
@@ -455,6 +455,7 @@ fn send_room_error(tx: &mpsc::UnboundedSender<RoomServerFrame>, code: &str, room
         message: String::new(),
         room_id: Some(room_id.to_string()),
         client_msg_id: None,
+        request_id: None,
     });
 }
 
@@ -464,6 +465,7 @@ fn send_error(tx: &mpsc::UnboundedSender<RoomServerFrame>, code: &str, message: 
         message: message.to_string(),
         room_id: None,
         client_msg_id: None,
+        request_id: None,
     });
 }
 
@@ -480,6 +482,19 @@ fn send_refusal(
         message: message.to_string(),
         room_id: None,
         client_msg_id: Some(client_msg_id),
+        request_id: None,
+    });
+}
+
+/// An error about one `RequestUpload`, naming it, so the app can tell a file the
+/// server will never take from one to try again later.
+fn send_upload_error(tx: &mpsc::UnboundedSender<RoomServerFrame>, code: &str, request_id: Uuid) {
+    let _ = tx.send(RoomServerFrame::Error {
+        code: code.to_string(),
+        message: String::new(),
+        room_id: None,
+        client_msg_id: None,
+        request_id: Some(request_id),
     });
 }
 
@@ -1503,20 +1518,21 @@ async fn handle_send(
 /// upload on a slow mobile link; far under R2's 7-day max.
 const PRESIGN_TTL: Duration = Duration::from_secs(600);
 
-/// Per-connection sliding-window rate limit on `RequestUpload`. Each grant
-/// inserts a row + mints a presigned PUT with no quota and (today) no reaper,
-/// so an unthrottled client could loop the frame to amass rows + uploaded
-/// objects. The WS read loop is sequential per connection, so this needs no
-/// locking. Generous enough that a real multi-file send (the client sends them
-/// sequentially) never trips it.
 /// Deleting a channel is rare (a person typing its name to confirm), so a
 /// handful a minute is generous; the limit only stops a client hammering the
 /// DB with deletes of made-up ids.
 const DELETE_RL_WINDOW: Duration = Duration::from_secs(60);
 const DELETE_RL_MAX: usize = 5;
 
+/// Per-connection sliding-window rate limit on `RequestUpload`. Each grant
+/// inserts a row + mints a presigned PUT with no quota and (today) no reaper,
+/// so an unthrottled client could loop the frame to amass rows + uploaded
+/// objects. The WS read loop is sequential per connection, so this needs no
+/// locking. A photo takes two (itself and its preview) and the app sends them
+/// one by one, so this is a photo a second, kept up for a minute; past it the
+/// app waits and carries on.
 const UPLOAD_RL_WINDOW: Duration = Duration::from_secs(60);
-const UPLOAD_RL_MAX: usize = 60;
+const UPLOAD_RL_MAX: usize = 120;
 
 // Typing presence is chatty by design: the client re-asserts `typing:true` on a
 // ~3s heartbeat while composing, plus start/stop toggles, so a real user emits
@@ -1581,7 +1597,7 @@ async fn handle_request_upload(
     let (store, r2) = match (state.store.as_ref(), state.r2.as_ref()) {
         (Some(s), Some(r)) => (s, r),
         _ => {
-            send_error(tx, error_codes::R2_UNAVAILABLE, "");
+            send_upload_error(tx, error_codes::R2_UNAVAILABLE, request_id);
             return;
         }
     };
@@ -1593,18 +1609,18 @@ async fn handle_request_upload(
     // Until then MAX_ATTACHMENT_BYTES is advisory, not enforced. Tracked as a
     // follow-up alongside the orphan reaper / upload quota below.
     if byte_size <= 0 || byte_size > MAX_ATTACHMENT_BYTES {
-        send_error(tx, error_codes::BLOB_TOO_LARGE, "");
+        send_upload_error(tx, error_codes::BLOB_TOO_LARGE, request_id);
         return;
     }
     match is_member(store.pool(), room_id, me.id).await {
         Ok(true) => {}
         Ok(false) => {
-            send_error(tx, error_codes::UNKNOWN_ROOM, "");
+            send_upload_error(tx, error_codes::UNKNOWN_ROOM, request_id);
             return;
         }
         Err(e) => {
             warn!("is_member (upload): {e}");
-            send_error(tx, "Internal", "");
+            send_upload_error(tx, "Internal", request_id);
             return;
         }
     }
@@ -1617,7 +1633,7 @@ async fn handle_request_upload(
     let blob_key = Ulid::new().to_string();
     if let Err(e) = insert_attachment(store.pool(), &blob_key, room_id, me.id, byte_size).await {
         error!("insert_attachment: {e}");
-        send_error(tx, "Internal", "");
+        send_upload_error(tx, "Internal", request_id);
         return;
     }
     let url = r2.presign_put(&blob_key, PRESIGN_TTL);

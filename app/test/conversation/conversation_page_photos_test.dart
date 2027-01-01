@@ -112,7 +112,7 @@ Future<void> _open(
           selfUsername: 'me',
           onSend: (_, _) {},
           onPickMedia: () async => const [],
-          onSendMedia: (_, _, _) async {},
+          onSendMedia: (_, _, _) async => true,
           onOpenMedia: onOpen,
           onRetry: onRetry,
         ),

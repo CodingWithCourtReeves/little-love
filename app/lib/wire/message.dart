@@ -71,6 +71,12 @@ class Msg {
   /// ([reactionKey]); read them with [reactionsOn].
   final Map<String, String> reactions;
 
+  /// Whether the server has it, so both phones know it by [id]. Until then
+  /// nothing can point at it: a reaction or a quote would name an id the
+  /// partner has never seen.
+  bool get isConfirmed =>
+      sendStatus == SendStatus.sent || sendStatus == SendStatus.read;
+
   /// This message as it is in [messages] now, across the swap of its local id
   /// for the server's. Null once it is gone.
   Msg? liveIn(List<Msg> messages) {

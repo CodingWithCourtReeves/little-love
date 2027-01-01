@@ -62,7 +62,9 @@ class _MediaFileState extends ConsumerState<MediaFile> {
     _failedOn = null;
     final item = widget.item;
     if (item == null) return;
-    if (_known[item.blobKey] case final file?) {
+    // Still there? Signing out wipes the folder, and signing in again asks for
+    // the same photos.
+    if (_known[item.blobKey] case final file? when file.existsSync()) {
       _file = file;
     } else {
       unawaited(_lookOnPhone(item));

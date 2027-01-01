@@ -10,27 +10,34 @@ import 'package:littlelove/conversation/save_media.dart';
 import 'package:littlelove/theme/app_palette.dart';
 import 'package:littlelove/wire/message.dart';
 
-AttachmentDescriptor _photo(int i) => AttachmentDescriptor(
-  blobKey: 'blob-$i',
-  contentKeyB64: '',
-  nonceB64: '',
-  mime: 'image/jpeg',
-  filename: '',
-  size: 1,
-  width: 900,
-  height: 1200,
-  durationMs: null,
-  thumbB64: '',
-);
+AttachmentDescriptor _photo(int i, {bool local = false}) =>
+    AttachmentDescriptor(
+      blobKey: local ? 'local-$i' : 'blob-$i',
+      contentKeyB64: '',
+      nonceB64: '',
+      mime: 'image/jpeg',
+      filename: '',
+      size: 1,
+      width: 900,
+      height: 1200,
+      durationMs: null,
+      thumbB64: '',
+    );
 
-Msg _group({Map<String, String> reactions = const {}}) => Msg(
+Msg _group({
+  Map<String, String> reactions = const {},
+  SendStatus sendStatus = SendStatus.sent,
+  Set<int> local = const {},
+}) => Msg(
   id: 'g1',
+  clientMsgId: sendStatus == SendStatus.sent ? null : 'g1',
+  sendStatus: sendStatus,
   from: 'kaitlyn',
   to: 'r1',
   body: '',
   ts: DateTime(2026, 6, 13, 10, 5),
-  attachment: _photo(0),
-  album: [for (var i = 0; i < 5; i++) _photo(i)],
+  attachment: _photo(0, local: local.contains(0)),
+  album: [for (var i = 0; i < 5; i++) _photo(i, local: local.contains(i))],
   reactions: reactions,
 );
 
@@ -39,9 +46,14 @@ typedef _Calls = ({
   List<(int, String)> reacted,
   List<String> saved,
   List<int?> popped,
+  List<String> retried,
 });
 
-Future<(ProviderContainer, _Calls)> _open(WidgetTester tester, Msg m) async {
+Future<(ProviderContainer, _Calls)> _open(
+  WidgetTester tester,
+  Msg m, {
+  void Function(AttachmentDescriptor)? onSave,
+}) async {
   tester.view
     ..physicalSize = const Size(402, 874)
     ..devicePixelRatio = 1;
@@ -51,10 +63,12 @@ Future<(ProviderContainer, _Calls)> _open(WidgetTester tester, Msg m) async {
     reacted: <(int, String)>[],
     saved: <String>[],
     popped: <int?>[],
+    retried: <String>[],
   );
   final c = ProviderContainer(
     overrides: [
       mediaSaverProvider.overrideWithValue((d) async {
+        onSave?.call(d);
         calls.saved.add(d.blobKey);
       }),
     ],
@@ -76,6 +90,7 @@ Future<(ProviderContainer, _Calls)> _open(WidgetTester tester, Msg m) async {
                   selfUsername: 'me',
                   onOpen: (_, i) => calls.opened.add(i),
                   onReact: (_, i, emoji) => calls.reacted.add((i, emoji)),
+                  onRetry: calls.retried.add,
                 ),
               ),
             ),
@@ -149,35 +164,58 @@ void main() {
     expect(calls.popped, [2]);
   });
 
-  testWidgets('a failed save says so and can be tried again', (tester) async {
-    final m = _group();
-    final c = ProviderContainer(
-      overrides: [
-        mediaSaverProvider.overrideWithValue(
-          (_) async => throw const FileSystemException('full'),
-        ),
-      ],
-    );
-    addTearDown(c.dispose);
-    c.read(messageStoreProvider('r1').notifier).add(m);
-    await tester.pumpWidget(
-      UncontrolledProviderScope(
-        container: c,
-        child: MaterialApp(
-          theme: buildAppTheme(AppPalette.light),
-          home: PhotoGridPage(
-            roomId: 'r1',
-            msg: m,
-            selfUsername: 'me',
-            onOpen: (_, _) {},
-          ),
-        ),
-      ),
+  testWidgets('a save that stops partway says how many went, and trying again '
+      'saves only the rest', (tester) async {
+    var full = true;
+    final (_, calls) = await _open(
+      tester,
+      _group(),
+      onSave: (d) {
+        if (full && d.blobKey == 'blob-2') {
+          throw const FileSystemException('full');
+        }
+      },
     );
     await tester.tap(find.text('Save all'));
     await tester.pumpAndSettle();
-    expect(find.text("Couldn't save to Photos."), findsOneWidget);
-    expect(find.text('Save all'), findsOneWidget);
+    expect(find.text("Saved 2 of 5. Couldn't save the rest."), findsOneWidget);
+    full = false;
+    await tester.pumpAndSettle(const Duration(seconds: 5));
+    await tester.tap(find.text('Save 3'));
+    await tester.pump();
+    await tester.pump();
+    expect(calls.saved, [for (var i = 0; i < 5; i++) 'blob-$i']);
+    await tester.pumpAndSettle(const Duration(seconds: 2));
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('before the server has it there is no reacting or replying, and '
+      'a tap on a failed photo sends the group again', (tester) async {
+    final (_, calls) = await _open(
+      tester,
+      _group(sendStatus: SendStatus.failed, local: {1}),
+    );
+    await tester.longPress(_cell(0));
+    await tester.pumpAndSettle();
+    expect(find.text('👍'), findsNothing);
+    expect(find.byKey(const Key('action-reply')), findsNothing);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('grid-reply')));
+    await tester.pumpAndSettle();
+    expect(calls.popped, isEmpty);
+    await tester.tap(_cell(1));
+    await tester.pumpAndSettle();
+    expect(calls.retried, ['g1']);
+    expect(calls.opened, isEmpty);
+  });
+
+  testWidgets('the buttons fit with very large text', (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 3;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await _open(tester, _group());
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('press and hold reacts to that photo, and the badge sits on it', (

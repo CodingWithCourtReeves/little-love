@@ -146,6 +146,14 @@ void main() {
     expect((without as RoomErrorFrame).roomId, isNull);
   });
 
+  test('RoomErrorFrame names the refused upload when the server does', () {
+    final refused = RoomServerFrame.fromJson(
+      jsonDecode('{"kind":"Error","code":"BlobTooLarge","request_id":"r1"}')
+          as Map<String, Object?>,
+    );
+    expect((refused as RoomErrorFrame).requestId, 'r1');
+  });
+
   test('RoomErrorFrame names the refused send when the server does', () {
     final refused = RoomServerFrame.fromJson(
       jsonDecode('{"kind":"Error","code":"BodyTooLarge","client_msg_id":"c1"}')

@@ -340,15 +340,23 @@ class SharedMediaTile extends StatelessWidget {
   Widget build(BuildContext context) => GestureDetector(
     behavior: HitTestBehavior.opaque,
     onTap: onTap,
-    child: Stack(
-      fit: StackFit.expand,
-      children: [
-        ChatPhoto(descriptor),
-        if (descriptor.isVideo)
-          const Center(
-            child: Icon(Icons.play_circle_fill, color: Colors.white, size: 32),
-          ),
-      ],
+    child: Semantics(
+      image: true,
+      label: mediaLabel([descriptor], 0),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ChatPhoto(descriptor),
+          if (descriptor.isVideo)
+            const Center(
+              child: Icon(
+                Icons.play_circle_fill,
+                color: Colors.white,
+                size: 32,
+              ),
+            ),
+        ],
+      ),
     ),
   );
 }
