@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../attachment/attachment_descriptor.dart';
 import '../wire/message.dart';
+import 'change_slot.dart';
 import 'link_preview.dart';
 
 /// An edit that arrived before its target row, held until the row lands. Carries
@@ -19,9 +20,10 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   /// mapped `targetId → username that requested the delete`. The buffer never
   /// re-adds a *validly* tombstoned id (one whose author matches the deleter),
   /// which keeps a delete sticky even if its target replays/arrives afterward
-  /// (e.g. a delete that races ahead of its target on a live connection). Not
-  /// persisted: the server replays the target before its delete on reconnect,
-  /// so the tombstone re-applies itself.
+  /// (e.g. a delete that races ahead of its target on a live connection).
+  /// [MessageDb] persists them and the router re-seeds this on hydrate
+  /// ([seedUnsent]): catching up can bring the target again, and it would show
+  /// until its delete came in behind it.
   ///
   /// Storing the deleter (not just the id) lets us enforce the unsend invariant
   /// on the apply path: only the author of a message may unsend it. Both
@@ -72,6 +74,23 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   /// apply (a spoofed deferred edit must not mutate the target).
   final Map<String, _PendingEdit> _edited = {};
 
+  /// The server id of the newest change applied to each [ChangeSlot]. Mirrors
+  /// `applied_changes` in [MessageDb]: catching up can bring an older edit or
+  /// reaction again, which must not show in place of the newer one. Changes made
+  /// on this phone have no server id until their echo comes in, and always apply.
+  final Map<ChangeSlot, String> _changes = {};
+
+  bool _alreadyApplied(ChangeSlot change, String? changeId) {
+    final newest = _changes[change];
+    return changeId != null &&
+        newest != null &&
+        newest.compareTo(changeId) >= 0;
+  }
+
+  void _noteApplied(ChangeSlot change, String? changeId) {
+    if (changeId != null) _changes[change] = changeId;
+  }
+
   /// True when [id] carries a tombstone authored by [from] — i.e. the delete
   /// targeting it came from the same user who wrote it. A tombstone recorded by
   /// a *different* user (a spoofed delete that raced ahead of its target) does
@@ -81,7 +100,8 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   @override
   List<Msg> build(String roomId) => const [];
 
-  /// Append a message. Idempotent on `Msg.id` — re-applying replays from the
+  /// Add a message, in its place by time: one missed while offline can come in
+  /// after newer ones. Idempotent on `Msg.id` — re-applying replays from the
   /// server won't double-up the buffer. A validly-tombstoned id is dropped on
   /// the spot (a spoofed delete that raced ahead does not suppress it), as is
   /// one I deleted for myself.
@@ -92,7 +112,20 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
     // A read receipt and/or an edit for this id may have arrived before the row
     // did; apply them now rather than leaving the bubble stale.
     final m = _maybeApplyEdit(_read.contains(msg.id) ? _markedRead(msg) : msg);
-    state = [...state, m];
+    state = [...state]..insert(_placeFor(m), m);
+  }
+
+  /// Before the first of the newer messages at the end. One of mine still being
+  /// sent has only this phone's clock for a time, so it doesn't count.
+  int _placeFor(Msg msg) {
+    var place = state.length;
+    for (var i = state.length - 1; i >= 0; i--) {
+      final other = state[i];
+      if (other.id == other.clientMsgId) continue;
+      if (!other.ts.isAfter(msg.ts)) break;
+      place = i;
+    }
+    return place;
   }
 
   /// [msg] with its send status promoted to read, unless it's already read.
@@ -168,6 +201,17 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   /// persisted ids from [MessageDb], loaded on hydrate before any replay.
   void seedDeletedForMe(Iterable<String> ids) => _deletedForMe.addAll(ids);
 
+  /// Remember which messages were unsent, and by whom, from [MessageDb].
+  void seedUnsent(Map<String, String> unsentBy) =>
+      unsentBy.forEach((id, by) => _deleted.putIfAbsent(id, () => by));
+
+  /// Take the newest changes applied from [MessageDb], read before the rows
+  /// given to [setAll]. They replace what is here: a change that came in since
+  /// may be missing from those rows, and has to apply when it comes again.
+  void seedChanges(Map<ChangeSlot, String> changes) => _changes
+    ..clear()
+    ..addAll(changes);
+
   /// Apply an unsend onto [targetId], requested by [requestedBy]. Only the
   /// author of a message may unsend it: if the target is present and was
   /// written by someone else, this is a spoofed delete — drop it on the floor
@@ -190,11 +234,15 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   /// (both partners share the room key, so either could craft this frame). If the
   /// target isn't in the buffer yet, defer it (see [_edited]); authorship is
   /// re-checked when the row lands. Idempotent for a given edit.
+  ///
+  /// [changeId] is the server id the edit came in; one older than the last
+  /// applied is dropped (see [_changes]).
   void applyEdit(
     String targetId, {
     required String requestedBy,
     required String text,
     LinkPreview? preview,
+    String? changeId,
   }) {
     // A message its author already unsent can't be edited (and a deferred edit
     // must never resurrect it): drop the edit if a valid tombstone exists.
@@ -202,12 +250,16 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
     // Deleted for me: nothing to show it on, and it must not wait in [_edited]
     // (mirrors MessageDb.applyEdit).
     if (_deletedForMe.contains(targetId)) return;
+    final change = editSlot(targetId, requestedBy);
+    if (_alreadyApplied(change, changeId)) return;
     final idx = state.indexWhere((m) => m.id == targetId);
     if (idx < 0) {
       _edited[targetId] = _PendingEdit(requestedBy, text, preview);
+      _noteApplied(change, changeId);
       return;
     }
     if (state[idx].from != requestedBy) return; // spoofed edit
+    _noteApplied(change, changeId);
     final next = [...state];
     next[idx] = _withEdit(state[idx], text, preview);
     state = next;
@@ -292,16 +344,21 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   /// Idempotent: re-applying the same value is a cheap rewrite, so the optimi-
   /// stic local apply and the server echo converge.
   ///
-  /// [photo] is the photo of a group it is on ([Msg.reactionKey]).
+  /// [photo] is the photo of a group it is on ([Msg.reactionKey]). [changeId] is
+  /// as in [applyEdit].
   void applyReaction(
     String targetId,
     String username,
     String emoji, {
     int photo = 0,
+    String? changeId,
   }) {
     final key = Msg.reactionKey(username, photo);
+    final change = reactionSlot(targetId, key);
+    if (_alreadyApplied(change, changeId)) return;
     final idx = state.indexWhere((m) => m.id == targetId);
     if (idx < 0) return;
+    _noteApplied(change, changeId);
     final current = state[idx].reactions;
     if (emoji.isEmpty && !current.containsKey(key)) return;
     if (current[key] == emoji && emoji.isNotEmpty) return;

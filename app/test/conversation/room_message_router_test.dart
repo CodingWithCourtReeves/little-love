@@ -199,11 +199,12 @@ Future<void> outboxDrained(OutboxStore outbox) async {
   throw StateError('outbox not drained');
 }
 
-/// The router writes the local projection after the store, and advances the
-/// high-water mark last, so waiting on it means the DB work has finished.
+/// The router writes the local projection after the store: wait until [id] is
+/// saved there, and for what follows its insert.
 Future<void> dbSettledAt(MessageDb db, String roomId, String id) async {
   for (var i = 0; i < 2000; i++) {
-    if (await db.highWaterMark(roomId) == id) return;
+    final saved = await db.messagesFor(roomId);
+    if (saved.any((m) => m.id == id)) return pumpEventQueue();
     await Future<void>.delayed(const Duration(milliseconds: 1));
   }
   throw StateError('db never reached $id');
@@ -1849,6 +1850,7 @@ void main() {
         roomId: 'room1',
       );
     }
+    await messageDb.advanceHighWaterMark('room1', '01B');
     final container = await _container(
       conn: conn,
       me: me,
@@ -2202,6 +2204,11 @@ void main() {
         }
         await Future<void>.delayed(const Duration(milliseconds: 1));
       }
+      // A replayed one moves the high-water mark after that.
+      while (replayed && await r.db.highWaterMark('room1') == null) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+      await pumpEventQueue();
       return feedback.reactionCount;
     }
 

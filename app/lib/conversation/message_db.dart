@@ -9,6 +9,7 @@ import '../attachment/attachment_descriptor.dart';
 import '../attachment/media_upload.dart';
 import '../channel/channel_picture.dart';
 import '../wire/message.dart';
+import 'change_slot.dart';
 import 'composer_draft.dart';
 import 'link_preview.dart';
 import 'message_content.dart';
@@ -26,7 +27,7 @@ import 'message_search.dart';
 /// SQLCipher-backed production impl, and a `.test` factory that wraps a plain
 /// ffi [Database] so unit tests skip the native crypto layer.
 abstract class MessageDb {
-  static const schemaVersion = 10;
+  static const schemaVersion = 11;
 
   /// SQLCipher-backed impl living at `<app-support>/messages.db`.
   static Future<MessageDb> open() async {
@@ -75,7 +76,7 @@ abstract class MessageDb {
     await db.execute(
       'CREATE INDEX messages_room_id_idx ON messages(room_id, id)',
     );
-    // Per-room high-water-mark (max stored server ULID) for delta sync.
+    // Per-room high-water-mark for delta sync; see [advanceHighWaterMark].
     await db.execute('''
       CREATE TABLE room_sync (
         room_id TEXT PRIMARY KEY,
@@ -96,6 +97,7 @@ abstract class MessageDb {
     await _createDeletedForMe(db);
     await _createMediaUploads(db);
     await _createPendingReads(db);
+    await _createAppliedChanges(db);
   }
 
   static Future<void> onUpgrade(Database db, int oldV, int newV) async {
@@ -180,6 +182,28 @@ abstract class MessageDb {
       await _createMediaUploads(db);
     }
     if (oldV < 10) await _createPendingReads(db);
+    if (oldV < 11) {
+      await _createAppliedChanges(db);
+      // Older builds moved the mark past messages they had missed. Forget it,
+      // so the next connection fetches everything once and fills those gaps.
+      await db.delete('room_sync');
+    }
+  }
+
+  /// The newest edit, and the newest reaction per person and photo, applied to
+  /// each message: [change_id] is the server id it came in. Catching up can
+  /// bring an older one again, which must not undo it, even for a moment.
+  ///
+  /// `IF NOT EXISTS` for the same downgrade reason as [_createDrafts].
+  static Future<void> _createAppliedChanges(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS applied_changes (
+        target_id TEXT NOT NULL,
+        slot      TEXT NOT NULL,
+        change_id TEXT NOT NULL,
+        PRIMARY KEY (target_id, slot)
+      )
+    ''');
   }
 
   /// Reads the server hasn't confirmed yet ([ReadReportNotifier]).
@@ -325,6 +349,14 @@ abstract class MessageDb {
   /// for seeding [MessageStore.seedDeletedForMe] on hydrate.
   Future<Set<String>> deletedForMeIds();
 
+  /// Every unsent id and who unsent it, across rooms, for seeding
+  /// [MessageStore.seedUnsent] on hydrate.
+  Future<Map<String, String>> unsentBy();
+
+  /// The newest change applied per message and [ChangeSlot], across rooms, for
+  /// seeding [MessageStore.seedChanges] on hydrate.
+  Future<Map<ChangeSlot, String>> appliedChanges();
+
   /// Rooms with any local data (messages, a sync anchor, a draft, an upload). The
   /// reconnect sweep compares this with the server's room list to find
   /// channels deleted while this phone was offline.
@@ -339,24 +371,27 @@ abstract class MessageDb {
   Future<List<AttachmentDescriptor>> purgeRoom(String roomId);
 
   /// Set [username] → [emoji] on [targetId], or remove it when [emoji] is empty.
-  /// No-op if the target isn't stored.
+  /// No-op if the target isn't stored, or if a change newer than [changeId] (the
+  /// server id this one came in) was applied before.
   Future<void> applyReaction(
     String targetId,
     String username,
     String emoji, {
     int photo = 0,
+    String? changeId,
   });
 
   /// Apply an edit onto [targetId]: replace its body with [text] and its link
   /// preview with [preview] (null clears it), and flag it edited. Only the author
   /// may edit: an edit whose [requestedBy] doesn't match a stored target's author
-  /// is dropped (spoofed). No-op if the target isn't stored (a later replay of
-  /// the edit, which follows its target, re-applies it).
+  /// is dropped (spoofed). Kept for later if the target isn't stored yet. No-op
+  /// if a change newer than [changeId] was applied before.
   Future<void> applyEdit(
     String targetId, {
     required String requestedBy,
     required String text,
     LinkPreview? preview,
+    String? changeId,
   });
 
   /// Mark the given ids' send status as read (double-heart).
@@ -373,8 +408,17 @@ abstract class MessageDb {
   /// The server knows [roomId] is read up to [upTo]. A newer saved read stays.
   Future<void> removePendingRead(String roomId, String upTo);
 
-  /// Max stored server id for [roomId] (delta-sync anchor), or null if empty.
+  /// Where catching up on [roomId] starts (delta-sync anchor): everything the
+  /// server sent up to this id is saved here. Null before the first catch-up.
   Future<String?> highWaterMark(String roomId);
+
+  /// Everything in [roomId] up to [id] is saved. Never moves the mark back.
+  ///
+  /// Only for a message the server replayed, once every one before it is saved.
+  /// Saving a live message says nothing about the ones missed before it: moving
+  /// the mark for those is how messages sent while this phone was offline used
+  /// to be lost.
+  Future<void> advanceHighWaterMark(String roomId, String id);
 
   /// Full-text search over message bodies, in [order]. Scoped to [roomId] when
   /// given (in-channel), otherwise across all rooms (global), and to messages
@@ -428,12 +472,8 @@ class SqliteMessageDb implements MessageDb {
       limit: 1,
     );
     if (tomb.isNotEmpty && tomb.first['requested_by'] == msg.from) return;
-    // Nor does one I deleted for me (its plaintext must not land again). The
-    // high-water-mark still advances so delta sync resumes past it.
-    if (await _isDeletedForMe(msg.id)) {
-      await _advanceHwm(roomId, msg.id);
-      return;
-    }
+    // Nor does one I deleted for me (its plaintext must not land again).
+    if (await _isDeletedForMe(msg.id)) return;
     await _db.insert(
       'messages',
       _toRow(msg, roomId),
@@ -451,7 +491,6 @@ class SqliteMessageDb implements MessageDb {
     }
     // An edit for this id may have arrived before the row did; apply it now.
     await _applyPendingEdit(msg.id, msg.from);
-    await _advanceHwm(roomId, msg.id);
   }
 
   @override
@@ -510,7 +549,6 @@ class SqliteMessageDb implements MessageDb {
       );
       return;
     }
-    await _advanceHwm(server.to, server.id);
     // The optimistic row is now under its authoritative server id: an edit that
     // raced ahead of this reconcile applies now.
     await _applyPendingEdit(server.id, server.from);
@@ -560,6 +598,40 @@ class SqliteMessageDb implements MessageDb {
   Future<Set<String>> deletedForMeIds() async {
     final rows = await _db.query('deleted_for_me', columns: ['target_id']);
     return {for (final r in rows) r['target_id'] as String};
+  }
+
+  @override
+  Future<Map<String, String>> unsentBy() async => {
+    for (final r in await _db.query('tombstones'))
+      r['target_id'] as String: r['requested_by'] as String,
+  };
+
+  @override
+  Future<Map<ChangeSlot, String>> appliedChanges() async => {
+    for (final r in await _db.query('applied_changes'))
+      (target: r['target_id'] as String, slot: r['slot'] as String):
+          r['change_id'] as String,
+  };
+
+  /// Whether [changeId], or a newer change, was already applied to [change].
+  Future<bool> _alreadyApplied(ChangeSlot change, String? changeId) async =>
+      changeId != null &&
+      (await _db.query(
+        'applied_changes',
+        where: 'target_id = ? AND slot = ? AND change_id >= ?',
+        whereArgs: [change.target, change.slot, changeId],
+        limit: 1,
+      )).isNotEmpty;
+
+  /// Call it once the change is saved: one noted but not saved would be refused
+  /// when it comes again.
+  Future<void> _noteApplied(ChangeSlot change, String? changeId) async {
+    if (changeId == null) return;
+    await _db.insert('applied_changes', {
+      'target_id': change.target,
+      'slot': change.slot,
+      'change_id': changeId,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   @override
@@ -614,6 +686,7 @@ class SqliteMessageDb implements MessageDb {
         'tombstones',
         'pending_edits',
         'deleted_for_me',
+        'applied_changes',
       ]) {
         await txn.delete(
           table,
@@ -651,8 +724,11 @@ class SqliteMessageDb implements MessageDb {
     String username,
     String emoji, {
     int photo = 0,
+    String? changeId,
   }) async {
     final key = Msg.reactionKey(username, photo);
+    final change = reactionSlot(targetId, key);
+    if (await _alreadyApplied(change, changeId)) return;
     final row = await _db.query(
       'messages',
       where: 'id = ?',
@@ -674,6 +750,7 @@ class SqliteMessageDb implements MessageDb {
       where: 'id = ?',
       whereArgs: [targetId],
     );
+    await _noteApplied(change, changeId);
   }
 
   @override
@@ -682,10 +759,13 @@ class SqliteMessageDb implements MessageDb {
     required String requestedBy,
     required String text,
     LinkPreview? preview,
+    String? changeId,
   }) async {
     // Deleted for me: the row is gone on purpose, so don't stash the new text
     // as a pending edit either.
     if (await _isDeletedForMe(targetId)) return;
+    final change = editSlot(targetId, requestedBy);
+    if (await _alreadyApplied(change, changeId)) return;
     final row = await _db.query(
       'messages',
       where: 'id = ?',
@@ -706,6 +786,7 @@ class SqliteMessageDb implements MessageDb {
         where: 'target_id = ?',
         whereArgs: [targetId],
       );
+      await _noteApplied(change, changeId);
       return;
     }
     // Target not stored yet (the edit raced ahead of its target's upsert, or the
@@ -718,6 +799,7 @@ class SqliteMessageDb implements MessageDb {
       'body': text,
       'link_preview': previewJson,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await _noteApplied(change, changeId);
   }
 
   /// Apply a pending edit recorded for [id] when its row finally lands, if the
@@ -936,6 +1018,7 @@ class SqliteMessageDb implements MessageDb {
     await _db.delete('deleted_for_me');
     await _db.delete('media_uploads');
     await _db.delete('pending_reads');
+    await _db.delete('applied_changes');
   }
 
   @override
@@ -984,7 +1067,8 @@ class SqliteMessageDb implements MessageDb {
       ) >
       0;
 
-  Future<void> _advanceHwm(String roomId, String id) async {
+  @override
+  Future<void> advanceHighWaterMark(String roomId, String id) async {
     await _db.rawInsert(
       'INSERT INTO room_sync(room_id, hwm) VALUES(?, ?) '
       'ON CONFLICT(room_id) DO UPDATE SET hwm = excluded.hwm '
