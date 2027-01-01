@@ -26,9 +26,12 @@ import 'package:littlelove/outbox/outbox_store.dart';
 import 'package:littlelove/push/push_bootstrap.dart';
 import 'package:littlelove/push/push_registration.dart';
 import 'package:littlelove/wire/frames.dart';
+import 'package:littlelove/wire/live_connection.dart';
 import 'package:littlelove/pairing/deep_link.dart';
 import 'package:littlelove/wire/message.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../support/fake_push.dart';
 
 /// Pure-async stores (no `dart:io`): real file I/O never completes inside the
 /// `testWidgets` fake-async zone, which would hang `signOut`'s awaits. These
@@ -203,12 +206,12 @@ void main() {
     MessageDb messageDb, {
     bool realMediaWipe = false,
     bool rebuildReadStateStore = false,
-    void Function()? onUnregister,
+    bool realPush = false,
   }) => [
     // Real file I/O never completes in the testWidgets fake-async zone.
     if (!realMediaWipe)
       attachmentCacheWipeProvider.overrideWithValue(() async {}),
-    pushUnregisterProvider.overrideWithValue(() async => onUnregister?.call()),
+    if (!realPush) pushUnregisterProvider.overrideWithValue(() async {}),
     keystoreProvider.overrideWithValue(InMemoryKeystore()),
     accountLocalStoreProvider.overrideWithValue(_NoopAccountStore()),
     if (rebuildReadStateStore)
@@ -257,26 +260,48 @@ void main() {
     expect(messageDb.cleared, isTrue);
   });
 
-  testWidgets('signOut stops notifications before the account goes, and the '
-      'next account asks for them again', (t) async {
+  testWidgets('signOut stops notifications before anything is wiped, and only '
+      'the next account starts them again', (t) async {
+    LocalAccount account(String username) => LocalAccount(
+      username: username,
+      ed25519PubBase64: '',
+      x25519PubBase64: '',
+      createdAt: DateTime.utc(2026),
+    );
+    LocalAccount? signedIn = account('court');
+    final push = FakePushService();
     final outbox = _GatedOutbox(Future<void>.value());
-    bool? wipedFirst;
-    var bootstraps = 0;
     final ref = await _mountRef(t, [
-      ...baseOverrides(
-        outbox,
-        _FakeMessageDb(),
-        onUnregister: () => wipedFirst = outbox.cleared,
+      ...baseOverrides(outbox, _FakeMessageDb(), realPush: true),
+      accountProvider.overrideWith((_) async => signedIn),
+      pushServiceProvider.overrideWithValue(push),
+      deviceIdStoreProvider.overrideWithValue(MemoryDeviceIds()),
+      liveConnectionProvider.overrideWith(
+        (_) => Completer<LiveConnection>().future,
       ),
-      pushBootstrapProvider.overrideWith((_) => bootstraps++),
     ]);
-    ref.read(pushBootstrapProvider);
+    // The home screen is still up, and watching, all through a sign-out.
+    final sub = ProviderScope.containerOf(
+      t.element(find.byType(SizedBox)),
+    ).listen(pushBootstrapProvider, (_, _) {});
+    addTearDown(sub.close);
+    await t.pumpAndSettle();
+    expect(push.calls, ['requestPermission']);
 
+    push.onUnregister = () => expect(outbox.cleared, isFalse);
+    signedIn = null;
     await signOut(ref);
     await t.pumpAndSettle();
-    expect(wipedFirst, isFalse);
-    ref.read(pushBootstrapProvider);
-    expect(bootstraps, 2);
+    expect(push.calls, ['requestPermission', 'unregister']);
+
+    signedIn = account('kaitlyn');
+    ref.invalidate(accountProvider);
+    await t.pumpAndSettle();
+    expect(push.calls, [
+      'requestPermission',
+      'unregister',
+      'requestPermission',
+    ]);
   });
 
   testWidgets('signOut gives the next account a fresh read-state store', (

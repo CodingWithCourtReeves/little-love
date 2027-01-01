@@ -13,12 +13,14 @@ import 'push_registration.dart';
 /// and routes notification taps (live + cold-launch) to the matching room.
 ///
 /// Exposed as a provider so the inbox screen can `watch` it once a room exists;
-/// Riverpod caches the result, so the body runs a single time per session.
+/// Riverpod caches the result, so the body runs once per signed-in account.
 final pushBootstrapProvider = Provider<void>((ref) {
   final push = ref.watch(pushServiceProvider);
   // Instantiating the registration provider starts its onToken listener, which
-  // sends RegisterPush over the live socket once a token arrives.
-  ref.watch(pushRegistrationProvider);
+  // sends RegisterPush over the live socket once a token arrives. Null when
+  // nobody is signed in: the home screen still watches this while an account
+  // signs out, and asking for permission then would register the phone again.
+  if (ref.watch(pushRegistrationProvider) == null) return;
 
   // One palette today; the future switcher overwrites this key.
   push.setPalette('twilight');

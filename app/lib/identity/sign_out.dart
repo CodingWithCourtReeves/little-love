@@ -18,7 +18,6 @@ import '../inbox/server_unread.dart';
 import '../outbox/outbox_store.dart';
 import '../profile/profile_publish_cache.dart';
 import '../profile/profile_store.dart';
-import '../push/push_bootstrap.dart';
 import '../push/push_registration.dart';
 import 'providers.dart';
 
@@ -103,9 +102,6 @@ Future<void> signOut(WidgetRef ref) async {
   ref.invalidate(readReportProvider);
   ref.invalidate(serverUnreadProvider);
   ref.invalidate(freshUnreadProvider);
-  // So the next account asks for notifications and registers this phone again.
-  ref.invalidate(pushRegistrationProvider);
-  ref.invalidate(pushBootstrapProvider);
   // clear() above closed this instance to late saves; the next account needs a
   // new one.
   ref.invalidate(readStateStoreProvider);

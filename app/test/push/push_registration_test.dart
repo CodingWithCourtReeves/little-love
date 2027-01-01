@@ -8,77 +8,15 @@ import 'package:littlelove/inbox/read_report.dart';
 import 'package:littlelove/inbox/room.dart';
 import 'package:littlelove/inbox/server_unread.dart';
 import 'package:littlelove/conversation/message_db.dart';
+import 'package:littlelove/identity/account_local.dart';
 import 'package:littlelove/identity/providers.dart';
 import 'package:littlelove/push/push_bootstrap.dart';
 import 'package:littlelove/push/push_registration.dart';
-import 'package:littlelove/push/push_service.dart';
-import 'package:littlelove/wire/frames.dart';
 import 'package:littlelove/wire/live_connection.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import '../support/fake_push.dart';
 import '../support/test_read_state.dart';
-
-class _FakeConn implements LiveConnection {
-  final List<Map<String, Object?>> sent = [];
-  List<Map<String, Object?>> kind(String k) => [
-    for (final m in sent)
-      if (m['kind'] == k) m,
-  ];
-  @override
-  Stream<RoomServerFrame> get incoming => const Stream.empty();
-  @override
-  void send(Object payload) => sent.add(payload as Map<String, Object?>);
-  @override
-  Future<void> get closed => Completer<void>().future;
-  @override
-  Future<void> close() async {}
-}
-
-class _FakePush implements PushService {
-  void Function(String, String)? token;
-  void Function(String)? tap;
-  String? pendingLaunch;
-  final List<String> calls = [];
-
-  @override
-  void onToken(void Function(String hexToken, String environment) cb) =>
-      token = cb;
-  @override
-  void onTap(void Function(String roomId) cb) => tap = cb;
-  @override
-  void onVoipToken(void Function(String hexToken, String environment) cb) {}
-  @override
-  Future<String?> voipToken() async => 'VOIP';
-  @override
-  Future<String> apnsEnvironment() async => 'sandbox';
-  @override
-  Future<bool> requestPermission() async => true;
-  @override
-  Future<String?> takePendingLaunchRoom() async {
-    final room = pendingLaunch;
-    pendingLaunch = null;
-    return room;
-  }
-
-  @override
-  Future<void> setPalette(String key) async {}
-  @override
-  Future<void> setPartnerName(String name) async {}
-  @override
-  Future<void> setBadge(int count) async => calls.add('badge $count');
-  @override
-  Future<void> clearRoom(String roomId) async => calls.add('clear $roomId');
-  @override
-  Future<void> unregister() async => calls.add('unregister');
-}
-
-class _MemoryIds implements DeviceIdStore {
-  final Map<String, String> _values = {};
-  @override
-  Future<String?> read(String key) async => _values[key];
-  @override
-  Future<void> write(String key, String value) async => _values[key] = value;
-}
 
 Room _room(String id) => Room(
   roomId: id,
@@ -90,7 +28,17 @@ Room _room(String id) => Room(
 void main() {
   setUpAll(sqfliteFfiInit);
 
-  Future<(ProviderContainer, _FakePush)> session(
+  LocalAccount? account;
+  setUp(
+    () => account = LocalAccount(
+      username: 'court',
+      ed25519PubBase64: '',
+      x25519PubBase64: '',
+      createdAt: DateTime.utc(2026),
+    ),
+  );
+
+  Future<(ProviderContainer, FakePushService)> session(
     Future<LiveConnection> Function() connect,
   ) async {
     final raw = await databaseFactoryFfi.openDatabase(
@@ -102,14 +50,14 @@ void main() {
       ),
     );
     addTearDown(raw.close);
-    final push = _FakePush();
+    final push = FakePushService();
     final c = ProviderContainer(
       overrides: [
         hermeticReadStateStore(),
-        accountProvider.overrideWith((_) async => null),
+        accountProvider.overrideWith((_) async => account),
         messageDbProvider.overrideWith((_) async => MessageDb.test(raw)),
         pushServiceProvider.overrideWithValue(push),
-        deviceIdStoreProvider.overrideWithValue(_MemoryIds()),
+        deviceIdStoreProvider.overrideWithValue(MemoryDeviceIds()),
         liveConnectionProvider.overrideWith((_) => connect()),
       ],
     );
@@ -119,7 +67,7 @@ void main() {
 
   test('tokens that arrive offline are registered on connecting, and again on '
       'every new connection', () async {
-    final conns = [_FakeConn(), _FakeConn()];
+    final conns = [FakePushConnection(), FakePushConnection()];
     var next = 0;
     final gate = Completer<void>();
     final (c, push) = await session(() async {
@@ -127,6 +75,8 @@ void main() {
       return conns[next++];
     });
     c.listen(pushRegistrationProvider, (_, _) {});
+    await c.read(accountProvider.future);
+    await c.pump();
     push.token!('ALERT', 'sandbox');
     await pumpEventQueue();
     gate.complete();
@@ -145,12 +95,46 @@ void main() {
   });
 
   test('signing out unregisters with the server and the phone', () async {
-    final conn = _FakeConn();
+    final conn = FakePushConnection();
     final (c, push) = await session(() async => conn);
     await c.read(liveConnectionProvider.future);
     await c.read(pushUnregisterProvider)();
     expect(conn.kind('UnregisterPush'), hasLength(1));
     expect(push.calls, ['unregister']);
+  });
+
+  test(
+    'once signing out has begun, nothing registers this phone again',
+    () async {
+      final conns = [FakePushConnection(), FakePushConnection()];
+      var next = 0;
+      final (c, push) = await session(() async => conns[next++]);
+      c.listen(pushRegistrationProvider, (_, _) {});
+      await pumpEventQueue();
+      push.token!('ALERT', 'sandbox');
+      await pumpEventQueue();
+
+      await c.read(pushUnregisterProvider)();
+      final sent = conns[0].sent.length;
+      // The connection drops and comes back, and iOS hands over a token, before
+      // the account is gone.
+      push.token!('ALERT2', 'sandbox');
+      c.invalidate(liveConnectionProvider);
+      await pumpEventQueue();
+      expect(conns[0].sent, hasLength(sent));
+      expect(conns[0].sent.last['kind'], 'UnregisterPush');
+      expect(conns[1].sent, isEmpty);
+    },
+  );
+
+  test('nobody signed in: no permission asked, nothing registered', () async {
+    account = null;
+    final conn = FakePushConnection();
+    final (c, push) = await session(() async => conn);
+    c.listen(pushBootstrapProvider, (_, _) {});
+    await pumpEventQueue();
+    expect(push.calls, isEmpty);
+    expect(conn.sent, isEmpty);
   });
 
   test('signing out offline still unregisters the phone', () async {
@@ -160,8 +144,8 @@ void main() {
   });
 
   group('the badge', () {
-    Future<(ProviderContainer, _FakePush)> synced() async {
-      final (c, push) = await session(() async => _FakeConn());
+    Future<(ProviderContainer, FakePushService)> synced() async {
+      final (c, push) = await session(() async => FakePushConnection());
       await c.read(liveConnectionProvider.future);
       c.read(inboxStateProvider.notifier).setRooms([_room('a'), _room('b')]);
       c.listen(badgeSyncProvider('court'), (_, _) {});
@@ -221,7 +205,7 @@ void main() {
   });
 
   test('a tapped notification opens its chat once the chat is known', () async {
-    final (c, push) = await session(() async => _FakeConn());
+    final (c, push) = await session(() async => FakePushConnection());
     c.read(inboxStateProvider.notifier).setRooms([_room('a')]);
     c.listen(pushBootstrapProvider, (_, _) {});
     await pumpEventQueue();

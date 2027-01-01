@@ -47,8 +47,8 @@ class PushService {
   Future<void> clearRoom(String roomId) =>
       _channel.invokeMethod<void>('clearRoom', roomId);
 
-  /// Stop this phone receiving message notifications, and clear the badge and
-  /// the ones already delivered. Works offline: iOS drops the token, and the
+  /// Stop this phone receiving notifications and calls, and clear the badge, the
+  /// notifications already delivered and the partner's name. Works offline: iOS drops the token, and the
   /// server forgets it the next time Apple refuses it. [requestPermission]
   /// registers again.
   Future<void> unregister() => _channel.invokeMethod<void>('unregister');

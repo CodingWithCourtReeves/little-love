@@ -5,6 +5,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:uuid/uuid.dart';
 
 import '../diagnostics/crash_reporting.dart';
+import '../identity/providers.dart';
 import '../wire/frames.dart';
 import '../wire/live_connection.dart';
 import 'push_service.dart';
@@ -60,6 +61,12 @@ class PushRegistration {
   /// The connection the tokens were last re-sent on.
   LiveConnection? _registeredOn;
 
+  bool _stopped = false;
+
+  /// Send nothing more: this account is signing out. Its connection can drop
+  /// and come back before it's gone, which would register this phone again.
+  void stop() => _stopped = true;
+
   void start() {
     _ref.listen<AsyncValue<LiveConnection>>(liveConnectionProvider, (_, next) {
       // An error (signed out) can still carry the old, dead connection.
@@ -93,6 +100,7 @@ class PushRegistration {
   /// Fetch the buffered PushKit token and register it. Retries a few times
   /// because the token may not have arrived from `PKPushRegistry` yet.
   Future<void> _pullVoipToken({int attempt = 0}) async {
+    if (_stopped) return;
     final token = await _push.voipToken();
     if (token != null && token.isNotEmpty) {
       final env = await _push.apnsEnvironment();
@@ -114,9 +122,11 @@ class PushRegistration {
     String environment,
     String tokenKind,
   ) async {
+    if (_stopped) return;
     final conn = _ref.read(liveConnectionProvider).valueOrNull;
     if (conn == null) return;
     final deviceId = await stableDeviceId(_deviceIdStore);
+    if (_stopped) return;
     conn.send(
       RegisterPushFrame(
         deviceId: deviceId,
@@ -140,6 +150,10 @@ class PushRegistration {
 
 final pushServiceProvider = Provider<PushService>((_) => PushService());
 
+final _usernameProvider = Provider<String?>(
+  (ref) => ref.watch(accountProvider).valueOrNull?.username,
+);
+
 final deviceIdStoreProvider = Provider<DeviceIdStore>(
   (_) => SecureDeviceIdStore(const FlutterSecureStorage()),
 );
@@ -150,6 +164,9 @@ final deviceIdStoreProvider = Provider<DeviceIdStore>(
 /// provider so tests can swap in a no-op.
 final pushUnregisterProvider = Provider<Future<void> Function()>(
   (ref) => () async {
+    if (ref.exists(pushRegistrationProvider)) {
+      ref.read(pushRegistrationProvider)?.stop();
+    }
     try {
       final conn = ref.read(liveConnectionProvider).valueOrNull;
       if (conn != null) {
@@ -167,7 +184,9 @@ final pushUnregisterProvider = Provider<Future<void> Function()>(
   },
 );
 
-final pushRegistrationProvider = Provider<PushRegistration>((ref) {
+/// One per signed-in account, null while there is none.
+final pushRegistrationProvider = Provider<PushRegistration?>((ref) {
+  if (ref.watch(_usernameProvider) == null) return null;
   final reg = PushRegistration(
     ref,
     ref.watch(pushServiceProvider),
