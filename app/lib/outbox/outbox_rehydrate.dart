@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../attachment/attachment_descriptor.dart';
+import '../attachment/media_uploader.dart';
 import '../calling/call_log.dart';
 import '../conversation/message_content.dart';
 import '../conversation/message_store.dart';
@@ -202,6 +203,8 @@ class _OutboxRehydrateGateState extends ConsumerState<OutboxRehydrateGate> {
             getMessageStore: (roomId) =>
                 ref.read(messageStoreProvider(roomId).notifier),
           );
+          if (!mounted) return;
+          await ref.read(mediaUploaderProvider).restore();
         });
       }
     }

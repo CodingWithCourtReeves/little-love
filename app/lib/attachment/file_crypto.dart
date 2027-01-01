@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 
@@ -37,6 +38,11 @@ Future<EncryptedFile> encryptFileBytes(Uint8List plain) async {
     ciphertext: out,
   );
 }
+
+/// [encryptFileBytes] off the UI thread. Top-level on purpose: a closure made
+/// inside an object takes the whole object along, which isolates refuse.
+Future<EncryptedFile> encryptFileBytesInBackground(Uint8List plain) =>
+    Isolate.run(() => encryptFileBytes(plain));
 
 Future<Uint8List> decryptFileBytes({
   required Uint8List key,

@@ -660,4 +660,28 @@ void main() {
       expect(container.read(messageStoreProvider('r1')), isEmpty);
     });
   });
+
+  test('loading the saved history keeps a send that is still on its way', () {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final store = container.read(messageStoreProvider('r1').notifier);
+    Msg msg(String id, {String? clientMsgId}) => Msg(
+      id: id,
+      from: 'court',
+      to: 'r1',
+      body: id,
+      ts: DateTime.utc(2027),
+      clientMsgId: clientMsgId,
+      sendStatus: clientMsgId == null ? SendStatus.sent : SendStatus.sending,
+    );
+    store
+      ..add(msg('cli-1', clientMsgId: 'cli-1'))
+      ..add(msg('old'))
+      ..setAll([msg('a'), msg('b')]);
+    expect(container.read(messageStoreProvider('r1')).map((m) => m.id), [
+      'a',
+      'b',
+      'cli-1',
+    ]);
+  });
 }

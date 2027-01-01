@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../app_lock/app_lock_settings.dart';
 import '../attachment/attachment_download.dart';
+import '../attachment/media_uploader.dart';
 import '../channel/channel_picture_provider.dart';
 import '../channel/pending_channel_actions.dart';
 import '../conversation/draft_preview_state.dart';
@@ -37,6 +38,10 @@ final attachmentCacheWipeProvider = Provider<Future<void> Function()>(
 /// cascades to tear down the live socket and identity (both watch it).
 Future<void> signOut(WidgetRef ref) async {
   final username = ref.read(accountProvider).valueOrNull?.username;
+
+  // Cut off photos being uploaded first, so nothing below races with them.
+  // Their rows go with messageDb.clear() and their files with the media cache.
+  ref.read(mediaUploaderProvider).stop();
 
   // Outbox wipe so a new account on this device never re-sends the old user's
   // queued messages. The outbox is a single device-global DB (see
@@ -97,6 +102,9 @@ Future<void> signOut(WidgetRef ref) async {
   // Media staged on a composer but never sent (in memory only; the text half
   // of the draft went with messageDb.clear() above).
   ref.invalidate(stagedMediaProvider);
+  // Stopped above; the next account needs one that runs.
+  ref.invalidate(mediaUploaderProvider);
+  ref.invalidate(uploadProgressProvider);
   // Per-room home-list state: the draft previews (their text was wiped with
   // messageDb.clear() above) and whether each room's history has loaded.
   ref.invalidate(draftPreviewProvider);

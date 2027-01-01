@@ -28,6 +28,10 @@ class EncryptedBlob {
   );
 }
 
+/// Starts the key of a file that is only on this phone so far (see
+/// `media_uploader.dart`). The server's keys are ULIDs, so they can't.
+const localBlobPrefix = 'local-';
+
 /// The `kind:"file"` payload carried inside the per-recipient encrypted message
 /// body (spec §3). Holds the per-file content key + metadata + an inline
 /// encrypted thumbnail. Full file bytes live in R2 under [blobKey].
@@ -68,6 +72,25 @@ class AttachmentDescriptor {
   /// and for messages from before previews had their own file; those show
   /// [thumbB64].
   final EncryptedBlob? preview;
+
+  /// Still waiting to be uploaded, from this phone.
+  bool get isLocal => blobKey.startsWith(localBlobPrefix);
+
+  /// [preview] as a file that can be fetched and cached like any other.
+  AttachmentDescriptor? get previewFile => preview == null
+      ? null
+      : AttachmentDescriptor(
+          blobKey: preview!.blobKey,
+          contentKeyB64: preview!.keyB64,
+          nonceB64: preview!.nonceB64,
+          mime: 'image/jpeg',
+          filename: '',
+          size: 0,
+          width: width,
+          height: height,
+          durationMs: null,
+          thumbB64: thumbB64,
+        );
 
   bool get isVideo => mime.startsWith('video/');
 

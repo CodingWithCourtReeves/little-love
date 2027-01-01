@@ -9,13 +9,18 @@ import '../wire/live_connection.dart';
 import 'attachment_descriptor.dart';
 import 'file_crypto.dart';
 
+final _plainExt = RegExp(r'^\.[a-z0-9]{1,8}$');
+final _plainKey = RegExp(r'^[A-Za-z0-9_-]+$');
+
 /// File extension for the on-disk cache, derived from the original filename or
 /// the mime type. iOS AVFoundation (video_player) needs a real extension like
 /// `.mp4`/`.mov` to choose a demuxer — a bare blob_key won't play.
 String _cacheExt(AttachmentDescriptor d) {
   final dot = d.filename.lastIndexOf('.');
-  if (dot != -1 && dot < d.filename.length - 1) {
-    return d.filename.substring(dot).toLowerCase();
+  if (dot != -1) {
+    // The name comes from the sender, so it MUST NOT be able to add a path.
+    final ext = d.filename.substring(dot).toLowerCase();
+    if (_plainExt.hasMatch(ext)) return ext;
   }
   switch (d.mime) {
     case 'video/mp4':
@@ -42,13 +47,40 @@ Future<Directory> attachmentsCacheDir() async => Directory(
   p.join((await getApplicationSupportDirectory()).path, 'attachments'),
 );
 
+/// Where [d] is cached in [dir]. Every path to a cached file is built here: the
+/// blob key and file name come out of a message, so a key that isn't a plain
+/// name throws [FormatException] instead of reaching the file system.
+File mediaFileIn(Directory dir, AttachmentDescriptor d) {
+  if (!_plainKey.hasMatch(d.blobKey)) {
+    throw const FormatException('blob key is not a plain name');
+  }
+  return File(p.join(dir.path, '${d.blobKey}${_cacheExt(d)}'));
+}
+
+/// [d]'s place in the cache, whether or not it is there yet. Creates the
+/// folder.
+Future<File> cachedMediaFile(AttachmentDescriptor d) async {
+  final dir = await attachmentsCacheDir();
+  await dir.create(recursive: true);
+  return mediaFileIn(dir, d);
+}
+
 /// Delete [d]'s decrypted cache file, if there is one (a deleted channel's
 /// media). Best-effort: sign-out still wipes the whole directory.
 Future<void> evictCachedAttachment(AttachmentDescriptor d) async {
   final dir = await attachmentsCacheDir();
-  final file = File(p.join(dir.path, '${d.blobKey}${_cacheExt(d)}'));
+  // An upload makes its preview file before the descriptor says so.
+  final local = d.isLocal ? '${d.blobKey}-preview.jpg' : null;
   try {
-    if (await file.exists()) await file.delete();
+    for (final file in [
+      mediaFileIn(dir, d),
+      if (d.previewFile case final preview?) mediaFileIn(dir, preview),
+      if (local != null) File(p.join(dir.path, local)),
+    ]) {
+      if (await file.exists()) await file.delete();
+    }
+  } on FormatException catch (_) {
+    // Nothing was ever cached under a key like that.
   } on FileSystemException catch (_) {
     // Safe to ignore: nothing links to the file once the room's rows are
     // gone, and sign-out deletes the directory.
@@ -65,11 +97,7 @@ Future<File> fetchAndDecrypt({
   http.Client? httpClient,
   Duration timeout = const Duration(seconds: 60),
 }) async {
-  final cacheDir = await attachmentsCacheDir();
-  await cacheDir.create(recursive: true);
-  final cached = File(
-    p.join(cacheDir.path, '${descriptor.blobKey}${_cacheExt(descriptor)}'),
-  );
+  final cached = await cachedMediaFile(descriptor);
   if (await cached.exists()) return cached;
 
   final granted = conn.incoming

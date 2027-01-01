@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:littlelove/attachment/attachment_descriptor.dart';
+import 'package:littlelove/attachment/media_upload.dart';
 import 'package:littlelove/conversation/link_preview.dart';
 import 'package:littlelove/conversation/composer_draft.dart';
 import 'package:littlelove/conversation/message_db.dart';
@@ -56,6 +57,15 @@ class _FakeReadStateStore implements ReadStateStore {
 /// No-op message store so sign-out's `clear()` doesn't hit the keychain/ffi
 /// under the widget-test binding.
 class _FakeMessageDb implements MessageDb {
+  @override
+  Future<List<MediaUpload>> uploads() async => const [];
+  @override
+  Future<void> addUpload(MediaUpload upload) async {}
+  @override
+  Future<bool> updateUpload(MediaUpload upload) async => false;
+  @override
+  Future<bool> removeUpload(String clientMsgId) async => false;
+
   @override
   Future<void> clear() async {}
   @override

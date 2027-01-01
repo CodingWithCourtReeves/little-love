@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../attachment/attachment_descriptor.dart';
 import '../wire/message.dart';
 import 'link_preview.dart';
 
@@ -133,17 +134,21 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
 
   /// Replace the buffer wholesale (e.g. on initial replay). Validly-tombstoned
   /// and deleted-for-me ids are filtered out so a wholesale reset can't
-  /// resurrect a deleted message.
+  /// resurrect a deleted message. My own sends that aren't confirmed yet stay,
+  /// after [messages]: they are restored from the outbox at launch, which can
+  /// finish before the history loads.
   void setAll(List<Msg> messages) {
-    state = List.unmodifiable(
-      _deleted.isEmpty && _deletedForMe.isEmpty
-          ? messages
-          : messages.where(
-              (m) =>
-                  !_validlyTombstoned(m.id, m.from) &&
-                  !_deletedForMe.contains(m.id),
-            ),
-    );
+    final pending = [
+      for (final m in state)
+        if (m.clientMsgId == m.id) m,
+    ];
+    state = List.unmodifiable([
+      ...messages.where(
+        (m) =>
+            !_validlyTombstoned(m.id, m.from) && !_deletedForMe.contains(m.id),
+      ),
+      ...pending,
+    ]);
   }
 
   /// Delete [id] from this device only: drop it from the buffer and remember it
@@ -255,6 +260,18 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
     final next = [...state];
     next[idx] = state[idx].copyWith(sendStatus: status);
     state = next;
+  }
+
+  /// Point the row [id] at [items], as its photos finish uploading. No-op if
+  /// not found.
+  void updateMedia(String id, List<AttachmentDescriptor> items) {
+    final idx = state.indexWhere((m) => m.id == id);
+    if (idx < 0) return;
+    state = [...state]
+      ..[idx] = state[idx].copyWith(
+        attachment: items.first,
+        album: items.length > 1 ? items : const [],
+      );
   }
 
   /// Apply a reaction onto the target message: set [username] → [emoji], or
