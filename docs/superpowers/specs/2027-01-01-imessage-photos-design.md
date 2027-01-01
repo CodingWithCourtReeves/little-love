@@ -50,13 +50,13 @@ A new kind, `photos`. One photo or video on its own stays `file`.
   caption. One photo on its own keeps its clearer inline picture, which older
   versions show.
 - A reaction may carry `photo`, the index it is on; so may a reply's reference.
+  Without it, the whole message (or its first photo) is meant.
 - Reacting and replying are offered once the server has the message: before that
   the other phone has no id to match them to.
 - The server names the message or upload an error is about (`client_msg_id`,
   `request_id`), so the app can fail that one and carry on with the rest.
-  Without it, the whole message (or its first photo) is meant.
 
-The server needs no change and learns nothing new: it sees encrypted files and
+Apart from naming errors, the server needs no change, and it learns nothing new: it sees encrypted files and
 an encrypted message, as before.
 
 ## Sending
