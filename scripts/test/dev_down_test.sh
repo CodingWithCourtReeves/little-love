@@ -251,6 +251,20 @@ refuses 2 "refuses an empty argument" down ""
 for call in "ps -a *" "volume ls*"; do
   refuses 1 "stops when 'docker $call' fails" env FAIL_ON="$call" "$REPO/scripts/dev-down.sh" --delete old
 done
+# A worktree that can't be read right now must not look deleted, even when its volumes are noted.
+mkdir -p "$TMP/badtr"
+cat > "$TMP/badtr/tr" <<'D'
+#!/usr/bin/env bash
+text="$(cat)"
+if [[ "$text" == *kept* ]]; then exit 1; fi
+/usr/bin/tr "$@" <<<"$text"
+D
+chmod +x "$TMP/badtr/tr"
+reset
+"$KEPT/scripts/dev-down.sh" >/dev/null
+before="$(left)" status=0
+PATH="$TMP/badtr:$PATH" down --delete kept >/dev/null 2>&1 || status=$?
+expect "$status $(left)" "1 $before" "stops when it can't tell a live worktree's project"
 mv "$REPO/.git" "$REPO/.git-away"
 refuses 1 "stops when git can't list the worktrees" down --delete old
 mv "$REPO/.git-away" "$REPO/.git"
@@ -287,6 +301,16 @@ echo SIM-9 > "$REPO/.dev/booted-sims"
 claim_simulator "$REPO" SIM-9
 expect "$(cat "$REPO/.dev/booted-sims")|$(cat "$KEPT/.dev/booted-sims")" "SIM-9|SIM-8" \
   "takes a simulator that was off over from the worktree that had it"
+printf 'SIM-8\nSIM-9\n' > "$KEPT/.dev/booted-sims"
+rm "$REPO/.dev/booted-sims"
+claims() { cat "$REPO/.dev/booted-sims" 2>/dev/null || true; }
+STUCK_SIM=SIM-9 claim_if_off "$REPO" SIM-9
+expect "$(claims)" "" "doesn't claim one that is on"
+status=0
+LIST_STATUS=1 claim_if_off "$REPO" SIM-9 2>/dev/null || status=$?
+expect "$status $(claims)" "1 " "claims none when it can't check"
+claim_if_off "$REPO" SIM-9
+expect "$(claims)|$(cat "$KEPT/.dev/booted-sims")" "SIM-9|SIM-8" "claims one that is off"
 printf 'SIM-8\nSIM-9\n' > "$REPO/.dev/booted-sims"
 STUCK_SIM=SIM-9 forget_off_simulators "$REPO"
 expect "$(cat "$REPO/.dev/booted-sims")" SIM-9 "forgets its own that are off by now"

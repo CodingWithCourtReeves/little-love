@@ -27,13 +27,19 @@ NL=$'\n'
 # Bash drops `set -e` inside $(...), so the functions below return on each failure: a step that
 # failed must never make a live worktree look deleted.
 
-# The compose project dev-env.sh gives the checkout at $1. Exits with 3 for a name compose
-# refuses, like v1.2: that checkout can't have anything in Docker.
+# The compose project dev-env.sh gives the checkout at $1. Exits with 3 for a folder whose name
+# compose refuses, like v1.2: that checkout can't have anything in Docker. That goes by the folder
+# itself, so a command failing in dev-env.sh can't pass for it.
 project_of() (
+  if [[ ! "${1##*/}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then exit 3; fi
   cd "$1" && source "$ROOT/scripts/dev-env.sh" || exit 1
-  if [[ ! "$COMPOSE_PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then exit 3; fi
-  echo "$COMPOSE_PROJECT_NAME"
+  [[ "$COMPOSE_PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] && echo "$COMPOSE_PROJECT_NAME"
 )
+own_project() {
+  project_of "$ROOT" && return
+  echo "Couldn't get a Docker project name from the folder ${ROOT##*/}, so Docker was left alone." >&2
+  return 1
+}
 
 # Whether the lines in $1 include the line $2.
 has_line() { [[ "$NL$1$NL" == *"$NL$2$NL"* ]]; }
@@ -102,7 +108,7 @@ live_projects() {
     if [[ $status -ne 0 ]]; then echo "Couldn't read the worktree at $path." >&2; return 1; fi
     all+="$line$NL"
   done
-  mine="$(project_of "$ROOT")" || return 1
+  mine="$(own_project)" || return 1
   if ! has_line "$all" "$mine"; then echo "Couldn't read the worktrees." >&2; return 1; fi
   printf '%s' "$all"
 }
@@ -181,7 +187,7 @@ check_wipe() {
     echo "$ROOT is the main checkout, so its database is kept. Nothing was stopped or removed." >&2
     exit 1
   fi
-  project="$(project_of "$ROOT")"
+  project="$(own_project)"
   live="$(live_projects)"
   for line in $live; do
     if [[ "$line" == "$project" ]]; then sharing=$((sharing + 1)); fi
@@ -210,7 +216,7 @@ stop() {
     echo "Stopped this checkout's api server, tunnels, flutter run and simulators."
   fi
   need_docker stopped
-  project="$(project_of "$ROOT")"
+  project="$(own_project)"
   check_ours "$project"
   containers="$(docker ps -aq --filter "label=$LABEL=$project")"
   if [[ -n "$containers" ]]; then

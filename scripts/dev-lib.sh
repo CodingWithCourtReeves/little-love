@@ -145,6 +145,16 @@ claim_simulator() {
   echo "$2" >> "$1/.dev/booted-sims"
 }
 
+# The same, if simulator $2 is off. Fails when that can't be checked.
+claim_if_off() {
+  local on
+  if ! on="$(simulators_on)"; then
+    echo "✗ The simulators aren't answering. Restarting the Mac is the reliable fix." >&2
+    return 1
+  fi
+  if [[ "$on" != *"$2"* ]]; then claim_simulator "$1" "$2"; fi
+}
+
 # Takes the simulators that are off out of checkout $1's list.
 forget_off_simulators() {
   local on udid

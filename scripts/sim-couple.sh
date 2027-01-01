@@ -52,15 +52,16 @@ ONLY=""
 case "${1:-}" in
   "") ;;
   down)
-    stop_own_simulators "$ROOT_DIR"
+    failed=0
+    stop_own_simulators "$ROOT_DIR" || failed=1
     if serving_phones "$ROOT_DIR"; then
-      echo "▶ stopped the simulators this script booted; left the api, which is serving the phones"
-      exit 0
+      echo "▶ left the api running: it is serving the phones"
+      exit $failed
     fi
     stop_own_processes "$ROOT_DIR" api
-    echo "▶ stopped the api and the simulators this script booted"
+    if [[ $failed -eq 0 ]]; then echo "▶ stopped the api and the simulators this script booted"; fi
     echo "  (postgres + minio left running; ./scripts/dev-down.sh stops them too)"
-    exit 0
+    exit $failed
     ;;
   load)
     mac_status
@@ -128,8 +129,10 @@ for side in court kaitlyn; do
   if [[ -n "$ONLY" && "$ONLY" != "$side" ]]; then continue; fi
   udid="$COURT_UDID"
   if [[ "$side" == kaitlyn ]]; then udid="$KAITLYN_UDID"; fi
+  # Claimed here, not only at the boot: opening Simulator.app turns on the last one it showed.
+  claim_if_off "$ROOT_DIR" "$udid"
   user="$(simulator_user "$ROOT_DIR" "$udid")"
-  if [[ -n "$user" ]] && booted "$udid"; then
+  if [[ -n "$user" ]]; then
     echo "✗ $user is using $side's simulator." >&2
     echo "  Pick others with COURT_SIM and KAITLYN_SIM, or run ./scripts/dev-down.sh there." >&2
     exit 1
@@ -140,6 +143,10 @@ done
 # one uses another database, so the app would find nobody there.
 stop_own_processes "$ROOT_DIR" api
 docker compose --progress quiet -f docker-compose.yml -f docker-compose.minio.yml stop api
+if [[ -n "$(lsof -nP -iTCP:"$API_PORT" -sTCP:LISTEN -t 2>/dev/null)" ]]; then
+  echo "✗ Port $API_PORT is taken, so the api server can't start. lsof -i :$API_PORT shows by what." >&2
+  exit 1
+fi
 
 echo "▶ 1/5 postgres + minio (docker)…"
 docker compose -f docker-compose.yml -f docker-compose.minio.yml up -d postgres minio minio-init >/dev/null
@@ -189,7 +196,7 @@ boot() { # $1 = udid  $2 = display name
   if booted "$1"; then return; fi
   wait_for_room "boot $2"
   # Before the boot, so a run that is killed halfway still gets it shut down.
-  claim_simulator "$ROOT_DIR" "$1"
+  claim_if_off "$ROOT_DIR" "$1"
   # A second simulator sometimes refuses its first boot with "Invalid argument", then boots
   # fine. And bootstatus can hang on one that did boot, hence the limits.
   for _ in 1 2 3; do

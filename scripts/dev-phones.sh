@@ -57,7 +57,8 @@ tunnel_url() { # $1 = tunnel name → its public https url
 
 # The tunnels' addresses are fixed, so only one checkout can have them. Another one's are not
 # ours to close: someone may be using the phones with it.
-others="$(other_tunnels "$ROOT_DIR" | head -1)"
+others="$(other_tunnels "$ROOT_DIR")"
+others="${others%%$'\n'*}"
 if [[ -n "$others" ]]; then
   echo "✗ Another checkout is serving the phones: ${others#* }" >&2
   echo "  When nobody is using it, run ./scripts/dev-phones.sh down there (or: kill ${others%% *})." >&2
