@@ -69,21 +69,23 @@ Future<File> cachedMediaFile(AttachmentDescriptor d) async {
 /// media). Best-effort: sign-out still wipes the whole directory.
 Future<void> evictCachedAttachment(AttachmentDescriptor d) async {
   final dir = await attachmentsCacheDir();
-  // An upload makes its preview file before the descriptor says so.
-  final local = d.isLocal ? '${d.blobKey}-preview.jpg' : null;
-  try {
-    for (final file in [
-      mediaFileIn(dir, d),
-      if (d.previewFile case final preview?) mediaFileIn(dir, preview),
-      if (local != null) File(p.join(dir.path, local)),
-    ]) {
-      if (await file.exists()) await file.delete();
+  // Each on its own: a partner's message with a bad preview key must not keep
+  // the photo itself on disk.
+  for (final file in [
+    () => mediaFileIn(dir, d),
+    if (d.previewFile case final preview?) () => mediaFileIn(dir, preview),
+    // An upload makes its preview file before the descriptor says so.
+    if (d.isLocal) () => mediaFileIn(dir, d.localPreviewFile),
+  ]) {
+    try {
+      final f = file();
+      if (await f.exists()) await f.delete();
+    } on FormatException catch (_) {
+      // Nothing was ever cached under a key like that.
+    } on FileSystemException catch (_) {
+      // Safe to ignore: nothing links to the file once the room's rows are
+      // gone, and sign-out deletes the directory.
     }
-  } on FormatException catch (_) {
-    // Nothing was ever cached under a key like that.
-  } on FileSystemException catch (_) {
-    // Safe to ignore: nothing links to the file once the room's rows are
-    // gone, and sign-out deletes the directory.
   }
 }
 

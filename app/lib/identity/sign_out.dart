@@ -39,9 +39,10 @@ final attachmentCacheWipeProvider = Provider<Future<void> Function()>(
 Future<void> signOut(WidgetRef ref) async {
   final username = ref.read(accountProvider).valueOrNull?.username;
 
-  // Cut off photos being uploaded first, so nothing below races with them.
+  // Cut off photos being sent first and wait until they have let go, so nothing
+  // below races with them.
   // Their rows go with messageDb.clear() and their files with the media cache.
-  ref.read(mediaUploaderProvider).stop();
+  await ref.read(mediaUploaderProvider).stop();
 
   // Outbox wipe so a new account on this device never re-sends the old user's
   // queued messages. The outbox is a single device-global DB (see

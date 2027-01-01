@@ -311,7 +311,7 @@ abstract class MessageDb {
   /// for seeding [MessageStore.seedDeletedForMe] on hydrate.
   Future<Set<String>> deletedForMeIds();
 
-  /// Rooms with any local data (messages, a sync anchor, a draft). The
+  /// Rooms with any local data (messages, a sync anchor, a draft, an upload). The
   /// reconnect sweep compares this with the server's room list to find
   /// channels deleted while this phone was offline.
   Future<Set<String>> roomIds();
@@ -538,7 +538,8 @@ class SqliteMessageDb implements MessageDb {
   Future<Set<String>> roomIds() async {
     final rows = await _db.rawQuery(
       'SELECT room_id FROM messages UNION SELECT room_id FROM room_sync '
-      'UNION SELECT room_id FROM drafts',
+      'UNION SELECT room_id FROM drafts '
+      'UNION SELECT room_id FROM media_uploads',
     );
     return {for (final r in rows) r['room_id'] as String};
   }

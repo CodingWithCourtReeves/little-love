@@ -57,6 +57,9 @@ class _Bucket implements LiveConnection {
   var puts = 0;
   var _next = 0;
 
+  /// False leaves every upload request unanswered.
+  var grants = true;
+
   /// Answers the nth PUT (from 1) with a status, an error, or null to store it.
   FutureOr<int?> Function(int n)? onPut;
 
@@ -70,7 +73,7 @@ class _Bucket implements LiveConnection {
   @override
   void send(Object payload) {
     final f = payload as Map<String, Object?>;
-    if (f['kind'] != 'RequestUpload') return;
+    if (f['kind'] != 'RequestUpload' || !grants) return;
     final key = 'BLOB${_next++}';
     scheduleMicrotask(
       () => _frames.add(
@@ -394,7 +397,7 @@ void main() {
       final c = await launch();
       final up = c.read(mediaUploaderProvider);
       await up.send(roomId: 'room1', items: [_pick(1)]);
-      up.stop();
+      await up.stop();
       await db.clear();
       gate.complete(null);
       await up.idle;
@@ -402,6 +405,51 @@ void main() {
       expect(await outbox.pending(), isEmpty);
     },
   );
+
+  test('stopping waits for photos still being copied in, so a wipe after it '
+      'catches every file', () async {
+    final c = await launch();
+    final up = c.read(mediaUploaderProvider);
+    final sending = up.send(
+      roomId: 'room1',
+      items: [for (var i = 0; i < 6; i++) _pick(i)],
+    );
+    await up.stop();
+    await db.clear();
+    final cache = await attachmentsCacheDir();
+    if (await cache.exists()) await cache.delete(recursive: true);
+    await sending;
+    await up.idle;
+    expect(await db.uploads(), isEmpty);
+    expect(shown(c), isEmpty);
+    expect(await cache.exists(), isFalse);
+  });
+
+  test('stopping does not wait for an answer from the server', () async {
+    bucket.grants = false;
+    final c = await launch();
+    final up = c.read(mediaUploaderProvider);
+    final asked = Completer<void>();
+    c.listen(uploadProgressProvider, (_, next) {
+      if (next.isNotEmpty && !asked.isCompleted) asked.complete();
+    });
+    await up.send(roomId: 'room1', items: [_pick(1)]);
+    await asked.future;
+    // The request itself gives up after 30 seconds.
+    await up.stop().timeout(const Duration(seconds: 10));
+  });
+
+  test('a room with nothing but a waiting upload counts as having local data, '
+      'so it is swept once the channel is gone', () async {
+    bucket.onPut = (_) => throw const SocketException('gone');
+    final c = await launch();
+    final up = c.read(mediaUploaderProvider);
+    await up.send(roomId: 'room1', items: [_pick(1)]);
+    await up.idle;
+    expect(await db.roomIds(), {'room1'});
+    expect(await db.purgeRoom('room1'), hasLength(1));
+    expect(await db.roomIds(), isEmpty);
+  });
 
   test(
     "a file that isn't a picture is reported, and the rest still go",

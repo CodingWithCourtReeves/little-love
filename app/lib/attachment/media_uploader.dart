@@ -51,6 +51,10 @@ class MediaUploader {
   final Ref _ref;
 
   Future<void>? _running;
+
+  /// Calls to [send] still copying files in.
+  final _sending = <Future<void>>{};
+  final _stopping = Completer<void>();
   Timer? _again;
   var _backoff = _firstBackoff;
   var _stopped = false;
@@ -79,9 +83,26 @@ class MediaUploader {
     String? caption,
     ReplyRef? replyTo,
   }) async {
+    final done = Completer<void>();
+    _sending.add(done.future);
+    try {
+      return await _send(roomId, items, caption, replyTo);
+    } finally {
+      _sending.remove(done.future);
+      done.complete();
+    }
+  }
+
+  Future<SendMediaResult> _send(
+    String roomId,
+    List<StagedAttachment> items,
+    String? caption,
+    ReplyRef? replyTo,
+  ) async {
     final ready = <AttachmentDescriptor>[];
     var unreadable = 0, tooLarge = 0;
     for (final item in items) {
+      if (_stopped) break;
       if (item.bytes.length > maxAttachmentBytes) {
         tooLarge++;
         continue;
@@ -94,6 +115,7 @@ class MediaUploader {
         reportFault(e, st, context: 'media_stage');
       }
     }
+    if (_stopped) return (unreadable: unreadable, tooLarge: tooLarge);
     final me = (await _ref.read(accountProvider.future))?.username;
     if (me == null) throw StateError('no signed-in account');
     final db = await _ref.read(messageDbProvider.future);
@@ -109,6 +131,7 @@ class MediaUploader {
             : null,
         replyTo: i == 0 ? replyTo : null,
       );
+      if (_stopped) break;
       await db.addUpload(upload);
       if (_stopped) break;
       _bubbles(roomId).add(upload.toMsg(me));
@@ -171,11 +194,15 @@ class MediaUploader {
     await _deleteFiles(upload);
   }
 
-  /// Stop for good (sign-out). Cuts off a transfer in progress.
-  void stop() {
+  /// Stop for good (sign-out). Cuts off a transfer in progress, and returns
+  /// once nothing here can write a file or a row any more, so a wipe after it
+  /// misses nothing.
+  Future<void> stop() async {
     _stopped = true;
     _again?.cancel();
     _client?.close();
+    if (!_stopping.isCompleted) _stopping.complete();
+    await Future.wait([..._sending, idle]);
   }
 
   Future<MediaUpload?> _find(MessageDb db, String clientMsgId) async {
@@ -235,7 +262,7 @@ class MediaUploader {
       height: height,
       durationMs: null,
       thumbB64: '',
-      preview: poster == null ? null : _localPreview(key),
+      preview: poster == null ? null : AttachmentDescriptor.localPreviewOf(key),
     );
     await (await cachedMediaFile(d)).writeAsBytes(item.bytes, flush: true);
     if (poster != null) {
@@ -245,9 +272,6 @@ class MediaUploader {
     }
     return d;
   }
-
-  static EncryptedBlob _localPreview(String key) =>
-      EncryptedBlob(blobKey: '$key-preview', keyB64: '', nonceB64: '');
 
   Future<void> _run() async {
     final db = await _ref.read(messageDbProvider.future);
@@ -391,9 +415,8 @@ class MediaUploader {
           : await (await cachedMediaFile(poster)).readAsBytes(),
     );
     if (poster == null) {
-      final local = _withPreview(d, _localPreview(d.blobKey)).previewFile!;
       await (await cachedMediaFile(
-        local,
+        d.localPreviewFile,
       )).writeAsBytes(previews.preview, flush: true);
     }
     final preview = await _put(roomId, previews.preview);
@@ -431,7 +454,7 @@ class MediaUploader {
     if (_stopped || conn == null) throw const UploadInterrupted();
     final client = _client = _ref.read(uploadHttpClientProvider)();
     try {
-      final blobKey = await uploadCiphertext(
+      final upload = uploadCiphertext(
         conn: conn,
         roomId: roomId,
         ciphertext: enc.ciphertext,
@@ -440,6 +463,12 @@ class MediaUploader {
           if (!_stopped) onProgress?.call(sent);
         },
       );
+      // Whichever is first: waiting for a grant can't be cut off like the
+      // transfer can, and sign-out waits for this.
+      final blobKey = await Future.any([
+        upload,
+        _stopping.future.then<String>((_) => throw const UploadInterrupted()),
+      ]);
       return EncryptedBlob(
         blobKey: blobKey,
         keyB64: base64.encode(enc.key),
@@ -457,8 +486,10 @@ class MediaUploader {
     AttachmentDescriptor from,
     AttachmentDescriptor to,
   ) async {
-    final local = _withPreview(from, _localPreview(from.blobKey));
-    for (final (a, b) in [(local, to), (local.previewFile!, to.previewFile!)]) {
+    for (final (a, b) in [
+      (from, to),
+      (from.localPreviewFile, to.previewFile!),
+    ]) {
       try {
         await (await cachedMediaFile(
           a,
@@ -468,23 +499,6 @@ class MediaUploader {
       }
     }
   }
-
-  static AttachmentDescriptor _withPreview(
-    AttachmentDescriptor d,
-    EncryptedBlob preview,
-  ) => AttachmentDescriptor(
-    blobKey: d.blobKey,
-    contentKeyB64: d.contentKeyB64,
-    nonceB64: d.nonceB64,
-    mime: d.mime,
-    filename: d.filename,
-    size: d.size,
-    width: d.width,
-    height: d.height,
-    durationMs: d.durationMs,
-    thumbB64: d.thumbB64,
-    preview: preview,
-  );
 }
 
 /// How much of each photo has been sent, 0 to 1, by its local key. Only what
@@ -512,6 +526,6 @@ final mediaUploaderProvider = Provider<MediaUploader>((ref) {
   ref.listen(connectionUpProvider, (_, up) {
     if (up) unawaited(uploader.kick());
   });
-  ref.onDispose(uploader.stop);
+  ref.onDispose(() => unawaited(uploader.stop()));
   return uploader;
 });

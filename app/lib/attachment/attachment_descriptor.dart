@@ -77,20 +77,27 @@ class AttachmentDescriptor {
   bool get isLocal => blobKey.startsWith(localBlobPrefix);
 
   /// [preview] as a file that can be fetched and cached like any other.
-  AttachmentDescriptor? get previewFile => preview == null
-      ? null
-      : AttachmentDescriptor(
-          blobKey: preview!.blobKey,
-          contentKeyB64: preview!.keyB64,
-          nonceB64: preview!.nonceB64,
-          mime: 'image/jpeg',
-          filename: '',
-          size: 0,
-          width: width,
-          height: height,
-          durationMs: null,
-          thumbB64: thumbB64,
-        );
+  AttachmentDescriptor? get previewFile =>
+      preview == null ? null : _asFile(preview!);
+
+  /// Where a local item's preview goes. It exists before [preview] is set.
+  static EncryptedBlob localPreviewOf(String blobKey) =>
+      EncryptedBlob(blobKey: '$blobKey-preview', keyB64: '', nonceB64: '');
+
+  AttachmentDescriptor get localPreviewFile => _asFile(localPreviewOf(blobKey));
+
+  AttachmentDescriptor _asFile(EncryptedBlob blob) => AttachmentDescriptor(
+    blobKey: blob.blobKey,
+    contentKeyB64: blob.keyB64,
+    nonceB64: blob.nonceB64,
+    mime: 'image/jpeg',
+    filename: '',
+    size: 0,
+    width: width,
+    height: height,
+    durationMs: null,
+    thumbB64: thumbB64,
+  );
 
   bool get isVideo => mime.startsWith('video/');
 
