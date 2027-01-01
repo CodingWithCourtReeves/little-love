@@ -8,6 +8,7 @@ import '../channel/pending_channel_actions.dart';
 import '../conversation/draft_preview_state.dart';
 import '../conversation/message_db.dart';
 import '../conversation/room_hydration_state.dart';
+import '../conversation/room_message_router.dart';
 import '../conversation/staged_media_store.dart';
 import '../diagnostics/crash_reporting.dart';
 import '../inbox/active_room_provider.dart';
@@ -16,19 +17,18 @@ import '../inbox/read_report.dart';
 import '../inbox/read_state_provider.dart';
 import '../inbox/server_unread.dart';
 import '../outbox/outbox_store.dart';
+import '../profile/own_photo.dart';
 import '../profile/profile_publish_cache.dart';
 import '../profile/profile_store.dart';
 import '../push/push_registration.dart';
+import '../wire/live_connection.dart';
 import 'providers.dart';
 
 /// Deletes the on-disk decrypted media cache. A missing folder is fine. A
 /// provider so widget tests (fake-async zone, where real file I/O never
 /// completes) can swap in a no-op.
 final attachmentCacheWipeProvider = Provider<Future<void> Function()>(
-  (ref) =>
-      () => attachmentsCacheDir().then((d) async {
-        if (await d.exists()) await d.delete(recursive: true);
-      }),
+  (_) => wipeAttachmentsCache,
 );
 
 /// Sign the current account out of this device: wipe the local identity and all
@@ -40,118 +40,146 @@ final attachmentCacheWipeProvider = Provider<Future<void> Function()>(
 /// file, and the outbox queue, then invalidates [accountProvider] — which
 /// cascades to tear down the live socket and identity (both watch it).
 Future<void> signOut(WidgetRef ref) async {
+  // Not [ref]: it stops working if the screen that asked is closed meanwhile,
+  // which would leave the sign-out half done.
+  final container = ProviderScope.containerOf(ref.context, listen: false);
   var keyGone = false;
   try {
-    await _signOut(ref, onKeyGone: () => keyGone = true);
+    await _signOut(container, onKeyGone: () => keyGone = true);
   } catch (_) {
     if (keyGone) {
       // Too late to stay signed in. Notifications stay off, and the socket and
       // identity, which both watch this, go down. Signing out again finishes it.
-      ref.invalidate(accountProvider);
+      container.invalidate(accountProvider);
     } else {
-      // Still signed in, so this phone should go on getting notifications:
-      // start over with registering it.
-      ref.invalidate(signingOutProvider);
-      ref.invalidate(pushRegistrationProvider);
+      // Still signed in, so this phone should go on working: register it for
+      // notifications again, send photos, and get the messages back over a new
+      // connection.
+      container.invalidate(signingOutProvider);
+      container.invalidate(pushRegistrationProvider);
+      container.invalidate(mediaUploaderProvider);
+      container.invalidate(liveConnectionProvider);
     }
     rethrow;
+  } finally {
+    // The sign-out closed these. Open them again for the next account, or for
+    // this one if it's still here.
+    container.invalidate(outboxStoreProvider);
+    allowAttachmentDownloads();
+    _runningRouter(container)?.start();
   }
 }
 
+/// The message router, only if there is one: making it opens a connection.
+RoomMessageRouter? _runningRouter(ProviderContainer container) =>
+    container.exists(roomMessageRouterProvider)
+    ? container.read(roomMessageRouterProvider)
+    : null;
+
 Future<void> _signOut(
-  WidgetRef ref, {
+  ProviderContainer container, {
   required void Function() onKeyGone,
 }) async {
-  final username = ref.read(accountProvider).valueOrNull?.username;
+  final username = container.read(accountProvider).valueOrNull?.username;
 
   // While the connection is still up.
-  await ref.read(pushUnregisterProvider)();
+  await container.read(pushUnregisterProvider)();
+
+  // No more messages, and none half saved: the connection is up until the end,
+  // and one that arrived after the wipe below would stay for the next account.
+  await _runningRouter(container)?.stop();
 
   // Cut off photos being sent first and wait until they have let go, so nothing
   // below races with them.
   // Their rows go with messageDb.clear() and their files with the media cache.
-  await ref.read(mediaUploaderProvider).stop();
+  await container.read(mediaUploaderProvider).stop();
 
   // Outbox wipe so a new account on this device never re-sends the old user's
   // queued messages. The outbox is a single device-global DB (see
   // `outbox_store.dart` — `<app-support>/outbox.db`, not account-scoped), so a
   // fire-and-forget clear can lose the race with the next account's send loop
   // and leak the previous user's ciphertext. Await it. Stay best-effort,
-  // though — a failed clear must not abort sign-out — and don't touch `ref` in
-  // the callback (the await itself is safe before the disposal below).
-  final outboxFuture = ref.read(outboxStoreProvider.future);
+  // though — a failed clear must not abort sign-out. It also closes the store,
+  // so a send still being prepared (a voice memo, a link preview) is dropped.
+  final outboxFuture = container.read(outboxStoreProvider.future);
   await outboxFuture.then((s) => s.clear()).catchError((_) {});
 
   // Same reasoning for the local decrypted-message store: it's a single
   // device-global SQLCipher DB (`<app-support>/messages.db`, not account-scoped),
   // so a new account on this device could otherwise read the previous user's
   // plaintext history. Await it, best-effort.
-  final messageDbFuture = ref.read(messageDbProvider.future);
+  final messageDbFuture = container.read(messageDbProvider.future);
   await messageDbFuture.then((db) => db.clear()).catchError((_) {});
 
   // Decrypted received media and channel pictures cached on disk. The cache is
   // device-global (not account-scoped), so a new account would otherwise find
   // the previous couple's photos. Await it; best-effort.
-  await ref.read(attachmentCacheWipeProvider)().catchError((_) {
+  await container.read(attachmentCacheWipeProvider)().catchError((_) {
     // Best-effort: a failed delete must not abort sign-out, and there is
     // nothing useful to do about it here.
   });
 
   // 1. Persisted identity + per-account data.
   if (username != null) {
-    await ref.read(keystoreProvider).delete('llove.master.$username');
+    await container.read(keystoreProvider).delete('llove.master.$username');
   }
   onKeyGone();
-  await ref.read(accountLocalStoreProvider).delete();
+  // My own profile photo, kept outside the media cache. Best-effort.
+  await container.read(ownPhotoWipeProvider)().catchError((_) {});
+  await container.read(accountLocalStoreProvider).delete();
   // Best-effort: these are only times a chat was last read, and stopping here
   // would leave this account's state in memory for the next one.
-  await ref.read(readStateStoreProvider).clear().catchError((_) {});
+  await container.read(readStateStoreProvider).clear().catchError((_) {});
   // Drop the persisted avatar descriptor/blob key, or a new account on this
   // device would re-publish the previous user's avatar (ensureAvatarUploaded
   // short-circuits on the cache hit before reading the new avatarPath).
-  await ref
+  await container
       .read(profilePublishCacheProvider)
-      .setAvatar(null, null)
+      .clearForSignOut()
       .catchError((_) {});
+  container.invalidate(profilePublishCacheProvider);
   // Clear the crash-reporting opt-in so a new account on this device doesn't
   // inherit the previous user's consent (and stop any live transmission now).
   await CrashReporting.onSignOut().catchError((_) {});
   // The app-lock choices belong to this account; the next one starts from the
   // defaults (on, after 1 minute).
-  await ref.read(appLockSettingsProvider.notifier).reset().catchError((_) {});
+  await container
+      .read(appLockSettingsProvider.notifier)
+      .reset()
+      .catchError((_) {});
 
   // 2. In-memory session state that doesn't watch accountProvider.
-  ref.invalidate(inboxStateProvider);
-  ref.invalidate(inboxSyncedProvider);
-  ref.invalidate(readStateProvider);
-  ref.invalidate(readReportProvider);
-  ref.invalidate(serverUnreadProvider);
-  ref.invalidate(freshUnreadProvider);
+  container.invalidate(inboxStateProvider);
+  container.invalidate(inboxSyncedProvider);
+  container.invalidate(readStateProvider);
+  container.invalidate(readReportProvider);
+  container.invalidate(serverUnreadProvider);
+  container.invalidate(freshUnreadProvider);
   // clear() above closed this instance to late saves; the next account needs a
   // new one.
-  ref.invalidate(readStateStoreProvider);
-  ref.invalidate(activeRoomProvider);
-  ref.invalidate(requestedRoomProvider);
+  container.invalidate(readStateStoreProvider);
+  container.invalidate(activeRoomProvider);
+  container.invalidate(requestedRoomProvider);
   // The partner's decrypted profile + cached avatar files belong to this couple.
-  ref.invalidate(profileStoreProvider);
+  container.invalidate(profileStoreProvider);
   // Media staged on a composer but never sent (in memory only; the text half
   // of the draft went with messageDb.clear() above).
-  ref.invalidate(stagedMediaProvider);
+  container.invalidate(stagedMediaProvider);
   // Stopped above; the next account needs one that runs.
-  ref.invalidate(mediaUploaderProvider);
-  ref.invalidate(uploadProgressProvider);
+  container.invalidate(mediaUploaderProvider);
+  container.invalidate(uploadProgressProvider);
   // Per-room home-list state: the draft previews (their text was wiped with
   // messageDb.clear() above) and whether each room's history has loaded.
-  ref.invalidate(draftPreviewProvider);
-  ref.invalidate(roomHydratedProvider);
+  container.invalidate(draftPreviewProvider);
+  container.invalidate(roomHydratedProvider);
   // Channel pictures: the queued channel actions, the resolved picture per
   // channel, and the decrypted photo files (deleted from disk above).
-  ref.invalidate(pendingChannelActionsProvider);
-  ref.invalidate(currentChannelPictureProvider);
-  ref.invalidate(channelPhotoFileProvider);
+  container.invalidate(pendingChannelActionsProvider);
+  container.invalidate(currentChannelPictureProvider);
+  container.invalidate(channelPhotoFileProvider);
   // Reset the toggle's state so the next account sees it off (matches the
   // cleared pref above).
-  ref.invalidate(crashReportingProvider);
+  container.invalidate(crashReportingProvider);
   // NOTE: deliberately do NOT clear pendingPairCodeProvider here. A
   // /pair/<code> link captured at cold launch is pulled from the native
   // buffer exactly once (takePendingLaunchLink); the legitimate invitee flow
@@ -161,5 +189,5 @@ Future<void> _signOut(
 
   // 3. Drop back to the choice screen; this also disposes the live socket and
   // identity, which both watch accountProvider.
-  ref.invalidate(accountProvider);
+  container.invalidate(accountProvider);
 }

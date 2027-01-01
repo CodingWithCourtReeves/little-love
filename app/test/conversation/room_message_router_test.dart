@@ -39,6 +39,7 @@ import 'package:littlelove/profile/profile_envelope.dart';
 import 'package:littlelove/profile/profile_service.dart';
 import 'package:littlelove/profile/profile_store.dart';
 import 'package:littlelove/pairing/encryption.dart';
+import 'package:littlelove/push/push_registration.dart';
 import 'package:littlelove/wire/frames.dart';
 import 'package:littlelove/wire/live_connection.dart';
 import 'package:littlelove/wire/message.dart';
@@ -235,6 +236,39 @@ class _FailingMarkReadDb extends SqliteMessageDb {
     attempts++;
     throw StateError('markRead failed');
   }
+}
+
+/// A real db whose [upsert] waits on [gate], to hold a message that is about to
+/// be saved.
+class _GatedUpsertDb extends SqliteMessageDb {
+  _GatedUpsertDb(super.db);
+
+  final entered = Completer<void>();
+  final gate = Completer<void>();
+
+  @override
+  Future<void> upsert(Msg msg, {required String roomId}) async {
+    if (!entered.isCompleted) entered.complete();
+    await gate.future;
+    return super.upsert(msg, roomId: roomId);
+  }
+}
+
+/// Hands out room keys only once [_ready], to hold a message before its decrypt.
+class _GatedKeys extends RoomKeyCache {
+  _GatedKeys(this._ready);
+  final Future<DerivedIdentity> _ready;
+
+  @override
+  Future<Uint8List> getOrDeriveFor({
+    required String roomId,
+    required String peerX25519PubBase64,
+    required DerivedIdentity me,
+  }) async => super.getOrDeriveFor(
+    roomId: roomId,
+    peerX25519PubBase64: peerX25519PubBase64,
+    me: await _ready,
+  );
 }
 
 /// Records what the router asks the channel sender to send.
@@ -3473,6 +3507,135 @@ void main() {
       await pumpUntil(() => container.read(readStateProvider)['room2'] != null);
 
       expect(container.read(readStateProvider)['room1'], newer);
+    });
+  });
+
+  group('stop (sign-out)', () {
+    late DerivedIdentity me;
+    late DerivedIdentity peer;
+    setUp(() async {
+      me = await deriveIdentity(seedA);
+      peer = await deriveIdentity(seedB);
+    });
+
+    Future<MessageFrame> message(String id) async {
+      final key = await deriveRoomKey(
+        me: peer,
+        peerX25519Pub: me.x25519PublicKey,
+        roomId: 'room1',
+      );
+      return MessageFrame(
+        id: id,
+        roomId: 'room1',
+        from: 'kaitlyn',
+        ts: DateTime.utc(2026, 6, 10),
+        body: await encryptOutgoing(key, 'for your eyes only'),
+        replayed: false,
+      );
+    }
+
+    void pair(ProviderContainer c) =>
+        c.read(inboxStateProvider.notifier).setRooms([
+          Room(
+            roomId: 'room1',
+            name: '',
+            members: [_member('court', me), _member('kaitlyn', peer)],
+            createdAt: DateTime.utc(2026, 6, 10),
+          ),
+        ]);
+
+    test('waits for a message being saved, and saves none after', () async {
+      final conn = _FakeConn();
+      final db = _GatedUpsertDb(await _ffiDb());
+      final c = await _container(conn: conn, me: me, messageDb: db);
+      pair(c);
+      final router = c.read(roomMessageRouterProvider);
+      final late = await message('m2');
+      conn.emit(await message('m1'));
+      await db.entered.future;
+
+      var stopped = false;
+      final stop = router.stop().then((_) => stopped = true);
+      await pumpEventQueue();
+      expect(stopped, isFalse, reason: 'm1 would land after the wipe');
+
+      db.gate.complete();
+      await stop;
+      await db.clear();
+      conn.emit(late);
+      await pumpEventQueue();
+      expect(await db.messagesFor('room1'), isEmpty);
+    });
+
+    test('a message still being decrypted is not saved', () async {
+      final conn = _FakeConn();
+      final db = await _ffiMessageDb();
+      final identity = Completer<DerivedIdentity>();
+      final c = await _container(
+        conn: conn,
+        me: me,
+        messageDb: db,
+        overrides: [
+          roomKeyCacheProvider.overrideWithValue(_GatedKeys(identity.future)),
+        ],
+      );
+      pair(c);
+      final router = c.read(roomMessageRouterProvider);
+      conn.emit(await message('m1'));
+      await pumpEventQueue();
+
+      final stop = router.stop();
+      identity.complete(me);
+      await stop;
+      expect(await db.messagesFor('room1'), isEmpty);
+      expect(c.read(messageStoreProvider('room1')), isEmpty);
+    });
+
+    test('once started again it follows the next connection, never the one '
+        'it was stopped on', () async {
+      final old = _FakeConn();
+      final db = await _ffiMessageDb();
+      final c = await _container(conn: old, me: me, messageDb: db);
+      pair(c);
+      final router = c.read(roomMessageRouterProvider);
+      await router.stop();
+
+      // A reconnect while signing out still belongs to the old account.
+      final reconnect = _FakeConn();
+      router.attach(reconnect);
+      router.start();
+      // Providers go on carrying the old socket until the next one is up.
+      router.attach(reconnect);
+      reconnect.emit(await message('m1'));
+      await pumpEventQueue();
+      expect(await db.messagesFor('room1'), isEmpty);
+
+      final next = _FakeConn();
+      router.attach(next);
+      next.emit(await message('m2'));
+      await dbSettledAt(db, 'room1', 'm2');
+      expect((await db.messagesFor('room1')).single.id, 'm2');
+    });
+
+    test('a router made in the middle of a sign-out saves nothing until the '
+        'sign-out is over', () async {
+      final conn = _FakeConn();
+      final db = await _ffiMessageDb();
+      final c = await _container(conn: conn, me: me, messageDb: db);
+      pair(c);
+      c.read(signingOutProvider.notifier).state = true;
+      final router = c.read(roomMessageRouterProvider);
+      conn.emit(await message('m1'));
+      await pumpEventQueue();
+      expect(await db.messagesFor('room1'), isEmpty);
+
+      c.read(signingOutProvider.notifier).state = false;
+      await pumpEventQueue();
+      final next = _FakeConn();
+      router.attach(next);
+      next.emit(await message('m2'));
+      await dbSettledAt(db, 'room1', 'm2');
+      expect((await db.messagesFor('room1')).single.id, 'm2');
     });
   });
 }

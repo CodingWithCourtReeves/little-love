@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:littlelove/attachment/attachment_descriptor.dart';
@@ -18,6 +18,7 @@ import 'package:littlelove/inbox/inbox_state.dart';
 import 'package:littlelove/inbox/read_state_store.dart';
 import 'package:littlelove/outbox/outbox_store.dart';
 import 'package:littlelove/pairing/pairing_transport.dart';
+import 'package:littlelove/profile/own_photo.dart';
 import 'package:littlelove/push/push_registration.dart';
 import 'package:littlelove/screens/auth/auth_gate.dart';
 import 'package:littlelove/wire/frames.dart';
@@ -199,6 +200,7 @@ void main() {
     final store = _StubStore(acc);
     final keystore = InMemoryKeystore();
     await keystore.write('llove.master.court', 'seed');
+    final wiping = Completer<void>();
 
     await tester.pumpWidget(
       ProviderScope(
@@ -215,7 +217,8 @@ void main() {
           pairingTransportProvider.overrideWithValue(_FakeTransport()),
           inboxSyncedProvider.overrideWith((ref) => true),
           // Real file I/O never completes in the fake-async zone.
-          attachmentCacheWipeProvider.overrideWithValue(() async {}),
+          attachmentCacheWipeProvider.overrideWithValue(() => wiping.future),
+          ownPhotoWipeProvider.overrideWithValue(() async {}),
           // No platform to unregister from.
           pushUnregisterProvider.overrideWithValue(() async {}),
         ],
@@ -228,12 +231,67 @@ void main() {
     // Open the profile (top-left avatar) and sign out from there.
     await tester.tap(find.byKey(const Key('home-open-profile')));
     await tester.pumpAndSettle();
+    final picking = Completer<String?>();
+    const picker = MethodChannel('plugins.flutter.io/image_picker');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      picker,
+      (_) => picking.future,
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        picker,
+        null,
+      ),
+    );
+    await tester.tap(find.byKey(const Key('profile-avatar')));
     final signOutBtn = find.byKey(const Key('profile-sign-out'));
     await tester.ensureVisible(signOutBtn);
     await tester.pumpAndSettle();
     await tester.tap(signOutBtn);
     await tester.pumpAndSettle();
+    // The spinner never settles.
+    Future<void> busy() => tester.pumpFrames(
+      tester.widget(find.byType(ProviderScope)),
+      const Duration(seconds: 1),
+    );
     await tester.tap(find.byKey(const Key('confirm-signout')));
+    await busy();
+
+    // Until it's done there is no going back, where a chat could be opened and
+    // left on screen for the next account.
+    await tester.pageBack();
+    await busy();
+    expect(find.text('Profile'), findsOneWidget);
+    // Nor saving anything: it would write the deleted account back.
+    final name = find.byKey(const Key('profile-display-name'));
+    await tester.ensureVisible(name);
+    await busy();
+    await tester.enterText(name, 'Court');
+    await tester.tap(
+      find.byKey(const Key('profile-save-name')),
+      warnIfMissed: false,
+    );
+    await tester.pump();
+    expect(store.value?.displayName, isNull);
+    wiping.complete();
+    // A photo picked before the sign-out arrives while the screen slides away.
+    for (var i = 0; i < 20 && store.value != null; i++) {
+      await tester.pump();
+    }
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('Profile'), findsOneWidget);
+    picking.complete('/not/there.jpg');
+    await tester.pump();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pump();
+    expect(
+      find.text("Couldn't update photo"),
+      findsNothing,
+      reason: 'it tried to save it',
+    );
     await tester.pumpAndSettle();
 
     // The local identity is gone...

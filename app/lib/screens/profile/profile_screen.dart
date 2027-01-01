@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:path_provider/path_provider.dart';
 
 import '../../app_lock/app_lock_settings.dart';
 import '../../attachment/attachment_descriptor.dart';
@@ -16,6 +15,7 @@ import '../../identity/providers.dart';
 import '../../identity/sign_out.dart';
 import '../../inbox/inbox_state.dart';
 import '../../profile/avatar.dart';
+import '../../profile/own_photo.dart';
 import '../../profile/profile_publish_cache.dart';
 import '../../profile/profile_service.dart';
 import '../../theme/app_palette.dart';
@@ -38,6 +38,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   // account updates externally without clobbering an in-progress edit.
   String _seededName = '';
   bool _busy = false;
+  bool _signingOut = false;
 
   @override
   void dispose() {
@@ -48,30 +49,35 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   @override
   Widget build(BuildContext context) {
     final accountAsync = ref.watch(accountProvider);
-    return Scaffold(
-      backgroundColor: context.palette.bgCanvas,
-      appBar: AppBar(
-        backgroundColor: context.palette.bgSurface,
-        elevation: 0,
-        title: const Text('Profile'),
-      ),
-      body: accountAsync.when(
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error: (_, _) => const Center(child: Text('Could not load profile.')),
-        data: (account) {
-          if (account == null) {
-            return const Center(child: Text('No account on this device.'));
-          }
-          final loaded = account.displayName ?? '';
-          // Reseed only when the field hasn't been touched since our last seed,
-          // so an external account update is reflected but an in-progress edit
-          // is never clobbered.
-          if (_nameCtl.text == _seededName && _nameCtl.text != loaded) {
-            _nameCtl.text = loaded;
-          }
-          _seededName = loaded;
-          return _content(account);
-        },
+    // No leaving in the middle of a sign-out: a chat opened then would stay on
+    // screen, over the signup screen, for whoever comes next.
+    return PopScope(
+      canPop: !_signingOut,
+      child: Scaffold(
+        backgroundColor: context.palette.bgCanvas,
+        appBar: AppBar(
+          backgroundColor: context.palette.bgSurface,
+          elevation: 0,
+          title: const Text('Profile'),
+        ),
+        body: accountAsync.when(
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (_, _) => const Center(child: Text('Could not load profile.')),
+          data: (account) {
+            if (account == null) {
+              return const Center(child: Text('No account on this device.'));
+            }
+            final loaded = account.displayName ?? '';
+            // Reseed only when the field hasn't been touched since our last seed,
+            // so an external account update is reflected but an in-progress edit
+            // is never clobbered.
+            if (_nameCtl.text == _seededName && _nameCtl.text != loaded) {
+              _nameCtl.text = loaded;
+            }
+            _seededName = loaded;
+            return _content(account);
+          },
+        ),
       ),
     );
   }
@@ -182,7 +188,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             ],
           ),
         ),
-        if (_busy)
+        // Also keeps every control here from being used: anything saved in the
+        // middle of a sign-out would bring the deleted account back.
+        if (_busy || _signingOut)
           const Positioned.fill(
             child: ColoredBox(
               color: Color(0x33000000),
@@ -194,6 +202,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   }
 
   Future<void> _saveDisplayName(LocalAccount account) async {
+    if (_signingOut) return;
     final text = _nameCtl.text.trim();
     // v1 can't clear an existing name to null (LocalAccount.copyWith coalesces);
     // an empty field is a no-op rather than a clear.
@@ -227,7 +236,8 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
       source: ImageSource.gallery,
       imageQuality: 100,
     );
-    if (picked == null) return;
+    // The sheet closes before the photo is ready, so a sign-out can start first.
+    if (picked == null || _signingOut || !mounted) return;
     setState(() => _busy = true);
     final LocalAccount updated;
     // Phase 1: the local update. This is what "update photo" means to the user;
@@ -235,10 +245,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     try {
       final raw = await picked.readAsBytes();
       final squared = squareJpeg(raw);
-      final dir = await getApplicationDocumentsDirectory();
-      final path =
-          '${dir.path}/avatar_${DateTime.now().millisecondsSinceEpoch}.jpg';
-      await File(path).writeAsBytes(squared, flush: true);
+      final file = await newOwnPhotoFile();
+      final path = file.path;
+      await file.writeAsBytes(squared, flush: true);
       // Drop the previous avatar file so they don't accumulate.
       final old = account.avatarPath;
       if (old != null && old != path) {
@@ -340,11 +349,22 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
         ],
       ),
     );
-    if (confirmed != true) return;
-    await signOut(ref);
-    // Leave the (now identity-less) profile screen so AuthGate's signup screen,
-    // rebuilt underneath, is revealed.
-    if (mounted) Navigator.of(context).maybePop();
+    // Busy: a photo picked just before is still being saved.
+    if (confirmed != true || !mounted || _busy) return;
+    FocusScope.of(context).unfocus();
+    final navigator = Navigator.of(context);
+    setState(() => _signingOut = true);
+    try {
+      await signOut(ref);
+    } catch (_) {
+      // Only then: after a sign-out the screen is on its way out, and still must
+      // not save anything.
+      if (mounted) setState(() => _signingOut = false);
+      rethrow;
+    }
+    // Leave the (now identity-less) profile screen, and anything opened over it,
+    // so AuthGate's signup screen, rebuilt underneath, is revealed.
+    navigator.popUntil((route) => route.isFirst);
   }
 
   void _toast(String message) {

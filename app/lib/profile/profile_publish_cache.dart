@@ -14,19 +14,34 @@ class ProfilePublishCache {
   static const _kDescriptor = 'profile.avatar.descriptor';
   static const _kBlobKey = 'profile.avatar.blob_key';
 
+  /// Set by [clearForSignOut]; anything stored after that is dropped.
+  bool _closed = false;
+
+  /// Forget the avatar for good: an upload that finishes during a sign-out must
+  /// not leave its photo's key for the next account. Sign-out invalidates the
+  /// provider so that account gets a new instance.
+  Future<void> clearForSignOut() {
+    _closed = true;
+    return _store(null, null);
+  }
+
   /// Store (or clear, when [descriptor] is null) the last-published avatar.
-  Future<void> setAvatar(
-    AttachmentDescriptor? descriptor,
-    String? blobKey,
-  ) async {
+  Future<void> setAvatar(AttachmentDescriptor? descriptor, String? blobKey) =>
+      _store(descriptor, blobKey);
+
+  Future<void> _store(AttachmentDescriptor? descriptor, String? blobKey) async {
     final p = await SharedPreferences.getInstance();
     if (descriptor == null || blobKey == null) {
       await p.remove(_kDescriptor);
       await p.remove(_kBlobKey);
       return;
     }
-    await p.setString(_kDescriptor, jsonEncode(descriptor.toJson()));
-    await p.setString(_kBlobKey, blobKey);
+    if (_closed) return;
+    // Started together, so a clear can't land between the two.
+    await Future.wait([
+      p.setString(_kDescriptor, jsonEncode(descriptor.toJson())),
+      p.setString(_kBlobKey, blobKey),
+    ]);
   }
 
   Future<AttachmentDescriptor?> avatar() async {
