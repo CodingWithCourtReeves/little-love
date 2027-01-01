@@ -255,7 +255,7 @@ For every new or changed `RoomClientFrame` arm or REST route:
 
 - Any `pubspec.yaml` plugin change: was it verified with a real
   `flutter build ios` / device install? `flutter test` doesn't compile the
-  iOS plugin graph. Check the minimum iOS target (13) and that it doesn't
+  iOS plugin graph. Check the minimum iOS target (15) and that it doesn't
   pull GoogleMLKit.
 - New native capability → Info.plist purpose string.
 - Known iOS traps: `applicationIconBadgeNumber` is a no-op on iOS 18+ (use
