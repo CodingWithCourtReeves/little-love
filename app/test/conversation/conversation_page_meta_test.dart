@@ -219,7 +219,7 @@ void main() {
     await container.read(accountProvider.future);
     addMorningAndAfternoon(container);
 
-    await _pump(tester, container, use24h: true, onReact: (_, _) {});
+    await _pump(tester, container, use24h: true, onReact: (_, _, _) {});
     expect(find.text('09:03'), findsOneWidget);
     expect(find.text('14:32'), findsOneWidget);
     expect(find.text('Today 09:03'), findsOneWidget);
@@ -337,7 +337,7 @@ void main() {
               room: _room(),
               selfUsername: 'me',
               onSend: (_, _) {},
-              onReact: (_, _) {},
+              onReact: (_, _, _) {},
             ),
           ),
         ),
@@ -411,7 +411,7 @@ void main() {
               room: _room(),
               selfUsername: 'me',
               onSend: (_, _) {},
-              onReact: (_, _) {},
+              onReact: (_, _, _) {},
             ),
           ),
         ),

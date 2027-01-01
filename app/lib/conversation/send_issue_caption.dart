@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../theme/app_palette.dart';
 import '../wire/live_connection.dart';
+import 'chat_separator.dart';
 
 /// How long a send can show the in-flight clock before its run gets a caption
 /// saying so. Long enough to cover a slow link-preview fetch (capped at 7s) plus
@@ -10,8 +11,11 @@ import '../wire/live_connection.dart';
 const stuckSendAfter = Duration(seconds: 20);
 
 /// The one caption under a run of my messages that has a send problem: a
-/// failed send, or one stuck in flight past [stuckSendAfter]. Tapping the
-/// run's bubble retries its failed sends (handled by the page).
+/// failed send, or one stuck in flight past [stuckSendAfter]. Tapping it, or
+/// the run's bubble, retries the run's failed sends (handled by the page).
+///
+/// Sits on a pill, like [ChatSeparator] and for the same reason: no single
+/// text color is readable on the bare wallpaper.
 ///
 /// There is no delivery ACK besides the server's echo, and a send stays in the
 /// persistent outbox until that echo arrives, so a stuck send is **not**
@@ -35,17 +39,35 @@ class SendIssueCaption extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final online = ref.watch(connectionUpProvider);
     final palette = context.palette;
-    final (text, color) = switch ((online, failed)) {
-      (false, _) => ('Waiting for connection', palette.textMuted),
-      (true, true) => ("Couldn't send · tap to retry", palette.warningTone),
-      (true, false) => ('Still sending…', palette.textMuted),
+    final quietFill = palette.bgSurface.withValues(
+      alpha: ChatSeparator.scrimAlpha,
+    );
+    final (text, color, fill) = switch ((online, failed)) {
+      (false, _) => (
+        'Waiting for connection',
+        palette.separatorText,
+        quietFill,
+      ),
+      (true, true) => (
+        "Couldn't send · tap to retry",
+        palette.onDestructiveFill,
+        palette.destructiveFill,
+      ),
+      (true, false) => ('Still sending…', palette.separatorText, quietFill),
     };
     return Padding(
-      padding: const EdgeInsets.only(right: 16, top: 2, bottom: 2),
-      child: Text(
-        text,
-        key: const Key('send-issue-caption'),
-        style: TextStyle(color: color, fontSize: 11),
+      padding: const EdgeInsets.only(right: 16, top: 4, bottom: 2),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: fill,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Text(
+          text,
+          key: const Key('send-issue-caption'),
+          style: TextStyle(color: color, fontSize: 11),
+        ),
       ),
     );
   }

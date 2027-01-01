@@ -25,9 +25,18 @@ Color infoCardColor(AppPalette p) =>
 /// A page on the chat's wallpaper: veil, transparent app bar with a back pill
 /// (and an optional [title]), and [body] below the status bar.
 class InfoScaffold extends StatelessWidget {
-  const InfoScaffold({super.key, this.title, this.bar, required this.body});
+  const InfoScaffold({
+    super.key,
+    this.title,
+    this.bar,
+    this.action,
+    required this.body,
+  });
 
   final String? title;
+
+  /// A button at the top right.
+  final Widget? action;
 
   /// Replaces the back pill and [title] with a full-width row of its own (the
   /// search page's field and Cancel). Null keeps the back pill.
@@ -87,6 +96,7 @@ class InfoScaffold extends StatelessWidget {
                 ),
               )
             : null,
+        actions: [?action],
       ),
       body: WallpaperBackground(
         // A Material (not a ColoredBox) so the rows' ink paints on the veil

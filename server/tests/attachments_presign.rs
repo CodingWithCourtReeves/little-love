@@ -103,6 +103,8 @@ async fn oversize_upload_rejected() {
     let v = next_frame(&mut sock).await;
     assert_eq!(v["kind"], "Error");
     assert_eq!(v["code"], "BlobTooLarge");
+    // Named, so the app knows which upload to give up on.
+    assert_eq!(v["request_id"], "7c4e1c8a-7e7e-4b7a-9f23-1a0a17070707");
 }
 
 #[file_serial(db)]

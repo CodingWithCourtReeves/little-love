@@ -1,10 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
-import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
-import 'package:emoji_picker_flutter/emoji_picker_flutter.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
@@ -16,10 +13,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../attachment/attachment_descriptor.dart';
-import '../attachment/attachment_download.dart';
-import '../attachment/media_actions.dart';
 import '../attachment/staged_attachment.dart';
-import '../attachment/thumbnail.dart';
 import '../diagnostics/crash_reporting.dart';
 import '../audio/message_feedback.dart';
 import '../audio/playback_provider.dart';
@@ -58,10 +52,14 @@ import 'link_preview.dart';
 import 'love_tap.dart';
 import 'love_tap_button.dart';
 import 'message_db.dart';
+import 'message_menu.dart';
 import 'message_search.dart';
 import 'message_search_page.dart';
 import 'message_store.dart';
 import 'partner_status_line.dart';
+import 'photo_grid_page.dart';
+import 'photo_group.dart';
+import 'photo_tile.dart';
 import 'reaction_badge.dart';
 import 'reaction_burst.dart';
 import 'recording_overlay.dart';
@@ -69,8 +67,11 @@ import 'reply_quote.dart';
 import 'reply_ref.dart';
 import 'search_match_bar.dart';
 import 'search_terms.dart';
+import 'save_media.dart';
 import 'send_issue_caption.dart';
+import 'shared_media_page.dart';
 import 'staged_media_store.dart';
+import 'staged_media_strip.dart';
 import 'status_marker.dart';
 import 'time_format.dart';
 import 'typing_state.dart';
@@ -78,12 +79,10 @@ import 'typing_state.dart';
 typedef SendCallback = void Function(String text, ReplyRef? replyTo);
 typedef RenameCallback = void Function(String newName);
 typedef RetryCallback = void Function(String clientMsgId);
-typedef OpenAttachmentCallback = void Function(AttachmentDescriptor descriptor);
-typedef ReactCallback = void Function(String targetMessageId, String emoji);
 
-/// Quick-tap reactions in the long-press bar, Telegram style. The first is the
-/// double-tap default.
-const _quickReactions = ['❤️', '👍', '😂', '😮', '😢', '🙏'];
+/// [photo] is which one of a group; 0 for any other message.
+typedef ReactCallback =
+    void Function(String targetMessageId, String emoji, int photo);
 
 class _SendIntent extends Intent {
   const _SendIntent();
@@ -382,7 +381,7 @@ class ConversationPage extends ConsumerStatefulWidget {
     this.onDeleteForMe,
     this.onDeleteChannel,
     this.onTyping,
-    this.onOpenAttachment,
+    this.onOpenMedia,
     this.onSendVoice,
     this.focusMessageId,
   });
@@ -409,7 +408,10 @@ class ConversationPage extends ConsumerStatefulWidget {
   /// Send the staged media. The caption (composer text, may be empty) attaches
   /// to the last item so a multi-pick reads as one captioned run. [replyTo],
   /// when set, quotes an earlier message and attaches to the first item.
-  final Future<void> Function(
+  ///
+  /// Completes with whether any of it is on its way; if not, the caption and
+  /// the quote go back into the composer.
+  final Future<bool> Function(
     List<StagedAttachment> items,
     String caption,
     ReplyRef? replyTo,
@@ -447,7 +449,7 @@ class ConversationPage extends ConsumerStatefulWidget {
   final void Function(bool typing)? onTyping;
 
   /// Tapped a received/sent media tile to open it full-screen.
-  final OpenAttachmentCallback? onOpenAttachment;
+  final OpenMediaCallback? onOpenMedia;
 
   /// Send a recorded voice memo (encrypt + upload + fan out as kind:"audio").
   /// Null disables the composer mic's record gesture. [replyTo], when set,
@@ -615,9 +617,9 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
   /// the composer; attached to the next text/media/voice send then cleared.
   ReplyRef? _replyDraft;
 
-  void _startReply(Msg m) {
+  void _startReply(Msg m, {int photo = 0}) {
     HapticFeedback.lightImpact();
-    setState(() => _replyDraft = _replyRefFor(m));
+    setState(() => _replyDraft = _replyRefFor(m, photo: photo));
     _saveDraftSoon();
     _composerFocus.requestFocus();
   }
@@ -683,9 +685,10 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
 
   /// Build a [ReplyRef] snippet from a live message: kind from its attachment
   /// mime (image→photo, video→video, audio→voice, else file), or text; the
-  /// excerpt is the body truncated to 140 chars for text messages.
-  ReplyRef _replyRefFor(Msg m) {
-    final att = m.attachment;
+  /// excerpt is the body truncated to 140 chars for text messages. [photo] is
+  /// which one of a group is quoted.
+  ReplyRef _replyRefFor(Msg m, {int photo = 0}) {
+    final att = photo < m.media.length ? m.media[photo] : m.attachment;
     final String kind;
     if (att == null) {
       kind = 'text';
@@ -704,36 +707,38 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     final excerpt = body.isEmpty
         ? null
         : (body.length > 140 ? body.substring(0, 140) : body);
-    return ReplyRef(id: m.id, author: m.from, kind: kind, text: excerpt);
+    return ReplyRef(
+      id: m.id,
+      author: m.from,
+      kind: kind,
+      text: excerpt,
+      photo: photo,
+    );
   }
 
   /// Whether the message can be quoted in a reply. Real timeline bubbles
-  /// (text/media) are reply-able; call-log rows are not.
-  bool _canReply(Msg m) => !m.isTimelineEvent;
+  /// (text/media) are reply-able; call-log rows are not, and neither is
+  /// anything still on its way (see [Msg.isConfirmed]).
+  bool _canReply(Msg m) => !m.isTimelineEvent && m.isConfirmed;
 
-  /// Whether [m] carries an image/video attachment that can be saved to Photos
-  /// or shared (voice memos and text are excluded).
+  /// Whether reactions are offered on [m]; same limit as [_canReply].
+  bool _canReact(Msg m) => widget.onReact != null && m.isConfirmed;
+
+  /// Whether [m]'s photos are shown as a stack.
+  bool _isPile(Msg m) => m.media.length > maxCollagePhotos;
+
+  /// Which photo's reactions and widgets a key belongs to. The first keeps the
+  /// plain message key, like every message that isn't a group.
+  static String _photoKey(Msg m, int photo) {
+    final key = m.clientMsgId ?? m.id;
+    return photo == 0 ? key : '$key#$photo';
+  }
+
+  /// Whether [m] carries photos or videos that can be saved to Photos (voice
+  /// memos and text are excluded).
   bool _isSaveableMedia(Msg m) {
     final a = m.attachment;
     return a != null && (a.mime.startsWith('image/') || a.isVideo);
-  }
-
-  /// Decrypt the attachment to a local file (cached after the first fetch),
-  /// then save it to the camera roll. Toasts on success/failure.
-  Future<void> _saveAttachment(AttachmentDescriptor att) async {
-    final conn = ref.read(liveConnectionProvider).asData?.value;
-    if (conn == null) return;
-    try {
-      final file = await fetchAndDecrypt(conn: conn, descriptor: att);
-      await saveToGallery(file, att);
-      if (mounted) showLoveToast(context, 'Saved to Photos', icon: Icons.check);
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text("Couldn't save: $e")));
-      }
-    }
   }
 
   /// The live message with [id] from the current buffer, or null if it isn't
@@ -754,7 +759,13 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
   /// ("Photo" / "Voice message") for bare media, or "label · caption" when a
   /// captioned attachment is quoted.
   String _replyPreviewText(ReplyRef r) {
+    final pile = r.photo == 0 ? _lookupMessage(r.id) : null;
     final label = switch (r.kind) {
+      // Replying to a pile quotes all of it.
+      'photo' || 'video' when pile != null && _isPile(pile) => mediaCountLabel(
+        pile.media,
+        title: true,
+      ),
       'photo' => 'Photo',
       'video' => 'Video',
       'voice' => 'Voice message',
@@ -781,7 +792,9 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
   /// bubble. Tapping it jumps to the original.
   Widget _replyQuoteBanner(Msg m, {required bool onUserBubble}) {
     final live = _lookupMessage(m.replyTo!.id);
-    final r = live != null ? _replyRefFor(live) : m.replyTo!;
+    final r = live != null
+        ? _replyRefFor(live, photo: m.replyTo!.photo)
+        : m.replyTo!;
     return ReplyQuote(
       key: Key('reply-quote-${m.id}'),
       author: _replyAuthorLabel(r.author),
@@ -953,7 +966,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         selfUsername: widget.selfUsername,
         onRename: widget.onRename,
         onChannelPicture: widget.onChannelPicture,
-        onOpenAttachment: widget.onOpenAttachment,
+        onOpenMedia: widget.onOpenMedia,
         onDeleteChannel: widget.onDeleteChannel,
       ),
     );
@@ -1049,7 +1062,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         room: widget.room,
         selfUsername: widget.selfUsername,
         initialQuery: _searchController.text.trim(),
-        onOpenAttachment: widget.onOpenAttachment,
+        onOpenMedia: widget.onOpenMedia,
       ),
     );
     if (!mounted || pick == null || !_searching) return;
@@ -1187,27 +1200,18 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
       _stopTyping();
       return;
     }
-    // Staged media takes the composer text as a caption (on the last item) and
-    // flushes through onSendMedia. An empty caption is fine — just send the
-    // media. Text-only sends fall through to onSend below.
+    // Staged media takes the composer text as its caption and flushes through
+    // onSendMedia. An empty caption is fine — just send the media. No need to
+    // be online: it waits in the chat. Text-only sends fall through to onSend
+    // below.
     if (_staged.isNotEmpty) {
-      // Media uploads before it can be queued, so unlike text it can't wait in
-      // the outbox: sending it offline would clear the tray and caption and
-      // then fail. Keep everything staged and say why.
-      if (!ref.read(connectionUpProvider)) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            key: Key('offline-media-snackbar'),
-            content: Text(
-              "You're offline. Your photos and videos will wait here.",
-            ),
-          ),
-        );
-        return;
-      }
       HapticFeedback.lightImpact();
       final items = List<StagedAttachment>.of(_staged);
-      widget.onSendMedia?.call(items, text, _replyDraft);
+      if (widget.onSendMedia case final send?) {
+        unawaited(
+          _sendStaged(send(items, text, _replyDraft), text, _replyDraft),
+        );
+      }
       ref.read(wallpaperDriftProvider.notifier).bump();
       _stagedTray.clear();
       setState(() => _replyDraft = null);
@@ -1224,6 +1228,27 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     _controller.clear();
     unawaited(_drafts.clear());
     _stopTyping();
+  }
+
+  /// Put [caption] and [replyTo] back if [sending] comes to nothing (every file
+  /// unreadable or too large), unless something else has been typed since.
+  Future<void> _sendStaged(
+    Future<bool> sending,
+    String caption,
+    ReplyRef? replyTo,
+  ) async {
+    if (await sending || !mounted) return;
+    if (_editingId != null) {
+      // The composer shows the message being edited; this is what ending the
+      // edit puts back.
+      if (_textBeforeEdit.isNotEmpty) return;
+      _textBeforeEdit = caption;
+    } else {
+      if (_controller.text.isNotEmpty) return;
+      _controller.text = caption;
+    }
+    setState(() => _replyDraft ??= replyTo);
+    _saveDraftSoon();
   }
 
   /// Enter edit mode for [m]: prefill the composer with its text (cursor at the
@@ -1303,17 +1328,17 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
   /// Toggle/replace my reaction on [m]: tapping the one I already picked clears
   /// it; any other emoji replaces it (each person has at most one reaction,
   /// Telegram style).
-  void _react(Msg m, String emoji) {
+  void _react(Msg m, String emoji, {int photo = 0}) {
     final onReact = widget.onReact;
     if (onReact == null) return;
-    final removing = m.reactions[widget.selfUsername] == emoji;
+    final removing = m.reactionsOn(photo)[widget.selfUsername] == emoji;
     // A light tap as the reaction lands; a softer tick for taking it back.
     if (removing) {
       HapticFeedback.selectionClick();
     } else {
       HapticFeedback.lightImpact();
     }
-    onReact(m.id, removing ? '' : emoji);
+    onReact(m.id, removing ? '' : emoji, photo);
   }
 
   /// Record each row's reactions and queue a burst on any row where one just
@@ -1325,11 +1350,12 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
       final prev = _seenReactions[key];
       _seenReactions[key] = m.reactions;
       if (prev == null || identical(prev, m.reactions) || !animate) continue;
-      String? landed;
-      for (final MapEntry(key: user, value: emoji) in m.reactions.entries) {
-        if (emoji.isNotEmpty && prev[user] != emoji) landed = emoji;
+      for (final MapEntry(key: who, value: emoji) in m.reactions.entries) {
+        if (emoji.isEmpty || prev[who] == emoji) continue;
+        // A pile has one badge for all of its photos.
+        final photo = _isPile(m) ? 0 : Msg.parseReactionKey(who).$2;
+        _reactionBursts[_photoKey(m, photo)] = _Burst(++_burstSeq, emoji);
       }
-      if (landed != null) _reactionBursts[key] = _Burst(++_burstSeq, landed);
     }
   }
 
@@ -1415,9 +1441,46 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     }
   }
 
+  /// How many photos of a group are saved already, for groups whose save
+  /// stopped partway (keyed `clientMsgId ?? id`). Saving again carries on there.
+  final Map<String, int> _savedOfGroup = {};
+
+  /// Save [photo] of [m], or the whole group when null.
+  Future<void> _saveMedia(Msg m, int? photo) async {
+    final key = m.clientMsgId ?? m.id;
+    final start = photo ?? _savedOfGroup[key] ?? 0;
+    final count = photo == null ? m.media.length - start : 1;
+    // Not `ref`: the save carries on when this chat is closed.
+    final container = ProviderScope.containerOf(context, listen: false);
+    final roomId = widget.roomId;
+    final saved = await saveMedia(
+      context,
+      ref.read(mediaSaverProvider),
+      count,
+      (n) => m
+          .liveIn(container.read(messageStoreProvider(roomId)))
+          ?.media
+          .elementAtOrNull(start + n),
+    );
+    if (photo != null) return;
+    if (saved == count) {
+      _savedOfGroup.remove(key);
+    } else {
+      _savedOfGroup[key] = start + saved;
+    }
+  }
+
   /// Long-press a bubble → floating context menu anchored at the press: a
   /// quick-reaction bar (when reactions are enabled) plus Copy/Delete actions.
-  void _showReactionBar(Offset globalPos, Msg m) {
+  ///
+  /// [photo] is the one pressed in a group; [whole] means the group itself was
+  /// (its caption).
+  void _showReactionBar(
+    Offset globalPos,
+    Msg m, {
+    int photo = 0,
+    bool whole = false,
+  }) {
     final mine = m.from == widget.selfUsername;
     final canCopy = _canCopy(m);
     final canReply = _canReply(m);
@@ -1425,7 +1488,8 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     final edit = _editAction(m, mine);
     final delete = _deleteAction(m, mine);
     final deleteForMe = _deleteForMeAction(m);
-    if (widget.onReact == null &&
+    final canReact = _canReact(m);
+    if (!canReact &&
         !canReply &&
         !canCopy &&
         !isMedia &&
@@ -1436,28 +1500,30 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     }
     // On a confirmed message of mine, Delete reaches the partner's phone too;
     // say so now that Delete for Me sits next to it.
-    final unsends =
-        m.sendStatus == SendStatus.sent || m.sendStatus == SendStatus.read;
+    final unsends = m.isConfirmed;
+    final saves = whole || _isPile(m)
+        ? m.media
+        : [?m.media.elementAtOrNull(photo)];
     HapticFeedback.mediumImpact();
     final overlay = Overlay.of(context);
     final entry = OverlayEntry(
-      builder: (_) => _ReactionBarOverlay(
+      builder: (_) => MessageMenu(
         anchor: globalPos,
         timestamp: _formatFull(m.ts.toLocal(), use24h: _use24h),
-        selected: m.reactions[widget.selfUsername],
-        showReactions: widget.onReact != null,
+        selected: m.reactionsOn(photo)[widget.selfUsername],
+        showReactions: canReact,
         onPick: (emoji) {
           _dismissReactionBar();
-          _react(m, emoji);
+          _react(m, emoji, photo: photo);
         },
         onMore: () {
           _dismissReactionBar();
-          _openReactionPicker(m);
+          _openReactionPicker(m, photo: photo);
         },
         onReply: canReply
             ? () {
                 _dismissReactionBar();
-                _startReply(m);
+                _startReply(m, photo: photo);
               }
             : null,
         onCopy: canCopy
@@ -1475,7 +1541,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         onSaveMedia: isMedia
             ? () {
                 _dismissReactionBar();
-                _saveAttachment(m.attachment!);
+                unawaited(_saveMedia(m, whole || _isPile(m) ? null : photo));
               }
             : null,
         // Deletes get a firmer buzz than the light tap on reply/react: they
@@ -1485,9 +1551,21 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
             : () {
                 _dismissReactionBar();
                 HapticFeedback.mediumImpact();
-                delete();
+                // It may have been sent while the menu was open, and then it
+                // has to be unsent instead of cancelled.
+                final live = m.liveIn(
+                  ref.read(messageStoreProvider(widget.roomId)),
+                );
+                if (live != null) _deleteAction(live, mine)?.call();
               },
-        deleteLabel: unsends ? 'Unsend' : 'Delete',
+        saveLabel: saves.length > 1
+            ? 'Save ${mediaCountLabel(saves)}'
+            : 'Save to Photos',
+        // One message, so all of its photos go: say how many.
+        deleteLabel: [
+          unsends ? 'Unsend' : 'Delete',
+          if (m.album.isNotEmpty) mediaCountLabel(m.media),
+        ].join(' '),
         onDeleteForMe: deleteForMe == null
             ? null
             : () {
@@ -1514,43 +1592,9 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     _reactionEntry = null;
   }
 
-  Future<void> _openReactionPicker(Msg m) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: context.palette.bgSurface,
-      builder: (ctx) => SizedBox(
-        height: 320,
-        child: EmojiPicker(
-          onEmojiSelected: (category, emoji) {
-            Navigator.pop(ctx);
-            _react(m, emoji.emoji);
-          },
-          config: Config(
-            height: 320,
-            emojiViewConfig: EmojiViewConfig(
-              backgroundColor: context.palette.bgSurface,
-              columns: 7,
-              emojiSizeMax: 32,
-            ),
-            categoryViewConfig: CategoryViewConfig(
-              backgroundColor: context.palette.bgSurface,
-              indicatorColor: context.palette.accentUser,
-              iconColor: context.palette.textMuted,
-              iconColorSelected: context.palette.accentUser,
-            ),
-            bottomActionBarConfig: BottomActionBarConfig(
-              backgroundColor: context.palette.bgSurface,
-              buttonColor: context.palette.bgSurfaceAlt,
-              buttonIconColor: context.palette.accentUser,
-            ),
-            searchViewConfig: SearchViewConfig(
-              backgroundColor: context.palette.bgSurface,
-              buttonIconColor: context.palette.accentUser,
-            ),
-          ),
-        ),
-      ),
-    );
+  Future<void> _openReactionPicker(Msg m, {int photo = 0}) async {
+    final emoji = await pickEmoji(context);
+    if (emoji != null && mounted) _react(m, emoji, photo: photo);
   }
 
   void _submitFromIntent() {
@@ -2037,29 +2081,30 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
 
     // A run with a failed or stuck send collapses one caption under one bubble;
     // when the run has failures, tapping that bubble retries all of them.
-    Widget result;
-    if (issue == null) {
-      result = content;
-    } else {
-      final tappable = widget.onRetry != null && issue.failed
-          ? GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () {
-                for (final id in issue.retryIds) {
-                  widget.onRetry!(id);
-                }
-              },
-              child: content,
-            )
-          : content;
-      result = Column(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          tappable,
-          SendIssueCaption(failed: issue.failed),
-        ],
-      );
-    }
+    // The same widgets with and without an issue: wrapping the bubble only when
+    // there is one would rebuild it from nothing, and its photos would blink.
+    final retries = widget.onRetry != null && (issue?.failed ?? false);
+    final result = !mine
+        ? content
+        : GestureDetector(
+            behavior: retries
+                ? HitTestBehavior.opaque
+                : HitTestBehavior.deferToChild,
+            onTap: retries
+                ? () {
+                    for (final id in issue!.retryIds) {
+                      widget.onRetry!(id);
+                    }
+                  }
+                : null,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                content,
+                if (issue != null) SendIssueCaption(failed: issue.failed),
+              ],
+            ),
+          );
 
     // Keyed so a jump-to-message (search) can ensureVisible it; pulses a tint
     // while it's the highlighted target.
@@ -2077,10 +2122,10 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     );
     // Swipe a real bubble toward center (own → left, partner's → right) to
     // reply; call-log rows aren't reply-able.
-    if (!_canReply(m)) return container;
+    if (m.isTimelineEvent) return container;
     return _SwipeToReply(
       mine: mine,
-      onReply: () => _startReply(m),
+      onReply: _canReply(m) ? () => _startReply(m) : null,
       child: container,
     );
   }
@@ -2098,30 +2143,34 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
   /// gestures and, once someone has reacted, the reaction badge (#79) on its
   /// top corner toward the middle of the screen.
   Widget _side(Msg m, bool mine, {required Widget child}) {
-    final alignment = mine ? Alignment.centerRight : Alignment.centerLeft;
-    final bubble = _bubbleGestures(m, mine, child);
-    if (m.reactions.isEmpty) return Align(alignment: alignment, child: bubble);
     return Align(
-      alignment: alignment,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          Padding(
-            padding: EdgeInsets.only(
-              top: _badgeLift,
-              left: mine ? _badgeInset : 0,
-              right: mine ? 0 : _badgeInset,
-            ),
-            child: bubble,
+      alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+      child: _withBadge(m, mine, _bubbleGestures(m, mine, child)),
+    );
+  }
+
+  /// [bubble] with [m]'s reactions, if any, on its top inner corner.
+  Widget _withBadge(Msg m, bool mine, Widget bubble) {
+    final badge = _badgeFor(m);
+    if (badge == null) return bubble;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Padding(
+          padding: EdgeInsets.only(
+            top: _badgeLift,
+            left: mine ? _badgeInset : 0,
+            right: mine ? 0 : _badgeInset,
           ),
-          Positioned(
-            top: 0,
-            left: mine ? 0 : null,
-            right: mine ? null : 0,
-            child: _burstingBadge(m),
-          ),
-        ],
-      ),
+          child: bubble,
+        ),
+        Positioned(
+          top: 0,
+          left: mine ? 0 : null,
+          right: mine ? null : 0,
+          child: badge,
+        ),
+      ],
     );
   }
 
@@ -2129,41 +2178,85 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
   /// default reaction. Wraps just the bubble, not its reaction badge: a tap on
   /// the badge must not wait out the double-tap timeout. A media bubble's own
   /// tap-to-open still wins for a plain tap (deferToChild).
-  Widget _bubbleGestures(Msg m, bool mine, Widget bubble) {
+  Widget _bubbleGestures(
+    Msg m,
+    bool mine,
+    Widget bubble, {
+    int photo = 0,
+    bool whole = false,
+    VoidCallback? onTap,
+  }) {
     final canLongPress =
-        widget.onReact != null ||
+        _canReact(m) ||
+        _isSaveableMedia(m) ||
         _canReply(m) ||
         _canCopy(m) ||
         _editAction(m, mine) != null ||
         _deleteAction(m, mine) != null ||
         _deleteForMeAction(m) != null;
-    if (!canLongPress) return bubble;
+    if (!canLongPress && onTap == null) return bubble;
     return GestureDetector(
       behavior: HitTestBehavior.deferToChild,
-      onLongPressStart: (d) => _showReactionBar(d.globalPosition, m),
-      onDoubleTap: widget.onReact != null
-          ? () => _react(m, _quickReactions.first)
+      onTap: onTap,
+      onLongPressStart: canLongPress
+          ? (d) => _showReactionBar(
+              d.globalPosition,
+              m,
+              photo: photo,
+              whole: whole,
+            )
+          : null,
+      onDoubleTap: _canReact(m)
+          ? () => _react(m, quickReactions.first, photo: photo)
           : null,
       child: bubble,
     );
   }
 
-  /// The [ReactionBadge] for [m], popping in with a burst when a reaction just
-  /// landed on it.
-  Widget _burstingBadge(Msg m) {
+  /// The [ReactionBadge] for photo [photo] of [m] (0 for the whole of any other
+  /// message), popping in with a burst when a reaction just landed on it. Null
+  /// when there are none.
+  ///
+  /// A pile shows only its front photo, so its badge also covers reactions on
+  /// the ones behind; tapping it then opens them all.
+  Widget? _badgeFor(Msg m, {int photo = 0}) {
     final me = widget.selfUsername;
-    final theirs = m.reactions.entries
+    final reactions = m.reactionsOn(photo);
+    final key = _photoKey(m, photo);
+    final behind =
+        _isPile(m) &&
+        m.reactions.keys.any((k) => Msg.parseReactionKey(k).$2 > 0);
+    if (behind) {
+      final mine = <String>{}, theirs = <String>{};
+      for (final MapEntry(key: who, value: emoji) in m.reactions.entries) {
+        (Msg.parseReactionKey(who).$1 == me ? mine : theirs).add(emoji);
+      }
+      return _bursting(
+        key,
+        ReactionBadge(
+          key: Key('reaction-badge-$key'),
+          emojis: {...theirs, ...mine}.take(3).toList(),
+          hasMine: mine.isNotEmpty,
+          onTap: () => _openGroup(m),
+        ),
+      );
+    }
+    if (reactions.isEmpty) return null;
+    final theirs = reactions.entries
         .where((e) => e.key != me && e.value.isNotEmpty)
         .map((e) => e.value);
-    final mineEmoji = m.reactions[me];
-    final key = m.clientMsgId ?? m.id;
+    final mineEmoji = reactions[me];
     final badge = ReactionBadge(
       key: Key('reaction-badge-$key'),
       emojis: [...theirs, ?mineEmoji],
       hasMine: mineEmoji != null,
       // Take mine back, or (only theirs there) match it.
-      onTap: () => _react(m, mineEmoji ?? theirs.first),
+      onTap: () => _react(m, mineEmoji ?? theirs.first, photo: photo),
     );
+    return _bursting(key, badge);
+  }
+
+  Widget _bursting(String key, Widget badge) {
     final burst = _reactionBursts[key];
     if (burst == null) return badge;
     return ReactionBurst(
@@ -2184,11 +2277,178 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
 
   /// Heart (sent), double heart (read) or clock (sending) tucked into a
   /// bubble's bottom-right corner, Telegram style.
-  static Widget _markerWidget(_Marker marker) => StatusMarker(switch (marker) {
+  static Widget _markerWidget(_Marker marker) =>
+      StatusMarker(_statusMark(marker));
+
+  static StatusMark _statusMark(_Marker marker) => switch (marker) {
     _Marker.sending => StatusMark.sending,
     _Marker.sent => StatusMark.sent,
     _Marker.read => StatusMark.read,
-  });
+  };
+
+  /// Photos and videos stand on their own, with the quote above and the caption
+  /// below in bubbles of their own (iMessage).
+  Widget _mediaMessage(
+    Msg m,
+    bool mine,
+    RunPosition position,
+    _Marker? marker,
+  ) {
+    final items = m.media;
+    final hasCaption = m.body.isNotEmpty;
+    // Lines the pictures up with the bubbles, which keep this much free on
+    // the sender's side for their tail.
+    final gutter = EdgeInsets.only(
+      left: mine ? 0 : BubbleBackground.tailGutter,
+      right: mine ? BubbleBackground.tailGutter : 0,
+    );
+    // One per message, on the last photo; the caption's bubble has its own.
+    final meta = hasCaption
+        ? null
+        : PhotoMeta(
+            time: clockTime(m.ts.toLocal(), use24h: _use24h),
+            mark: marker == null ? null : _statusMark(marker),
+          );
+    // A failed one is sent again instead. The caption under the run retries
+    // everything in it; this is just the one that was tapped.
+    VoidCallback open(int i) => () {
+      if (widget.onRetry != null && m.sendStatus == SendStatus.failed) {
+        widget.onRetry!(m.clientMsgId ?? m.id);
+      } else {
+        widget.onOpenMedia?.call(m, i);
+      }
+    };
+    Widget tile(int i, Size size, {bool pile = false}) => PhotoTile(
+      label: pile ? mediaCountLabel(items, title: true) : mediaLabel(items, i),
+      key: Key('photo-${_photoKey(m, i)}'),
+      item: items[i],
+      size: size,
+      sendStatus: m.sendStatus,
+      sending: pile ? items : null,
+      meta: pile || i == items.length - 1 ? meta : null,
+    );
+
+    final Widget photos;
+    if (_isPile(m)) {
+      final size = PhotoTile.sizeOf(items.first);
+      photos = Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: mine
+            ? CrossAxisAlignment.end
+            : CrossAxisAlignment.start,
+        children: [
+          PhotoCount(items: items, onTap: () => _openGroup(m)),
+          _withBadge(
+            m,
+            mine,
+            _bubbleGestures(
+              m,
+              mine,
+              onTap: open(0),
+              PhotoPile(
+                items: items,
+                size: size,
+                front: tile(0, size, pile: true),
+              ),
+            ),
+          ),
+        ],
+      );
+    } else if (items.length > 1) {
+      photos = PhotoCollage(
+        items: items,
+        mine: mine,
+        badge: (i) => _badgeFor(m, photo: i),
+        photo: (i, size) {
+          final photo = _bubbleGestures(
+            m,
+            mine,
+            tile(i, size),
+            photo: i,
+            onTap: open(i),
+          );
+          // Inside the row's own swipe, and wins over it: a swipe on a photo
+          // replies to that photo.
+          return _SwipeToReply(
+            mine: mine,
+            onReply: _canReply(m) ? () => _startReply(m, photo: i) : null,
+            child: photo,
+          );
+        },
+      );
+    } else {
+      photos = _withBadge(
+        m,
+        mine,
+        _bubbleGestures(
+          m,
+          mine,
+          tile(0, PhotoTile.sizeOf(items.first)),
+          onTap: open(0),
+        ),
+      );
+    }
+    // Not [_side]: a reaction belongs on the picture's corner, and a wide
+    // caption would pull it away.
+    return Align(
+      alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: mine
+            ? CrossAxisAlignment.end
+            : CrossAxisAlignment.start,
+        children: [
+          if (m.replyTo != null)
+            Container(
+              constraints: const BoxConstraints(maxWidth: PhotoTile.maxWidth),
+              margin: gutter.copyWith(bottom: 3),
+              padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+              decoration: BoxDecoration(
+                color: mine
+                    ? context.palette.bubbleUserBg
+                    : context.palette.bubblePartnerBg,
+                borderRadius: BorderRadius.circular(PhotoTile.radius),
+              ),
+              child: _replyQuoteBanner(m, onUserBubble: mine),
+            ),
+          Padding(padding: gutter, child: photos),
+          if (hasCaption) ...[
+            const SizedBox(height: 6),
+            _bubbleGestures(
+              m,
+              mine,
+              whole: true,
+              _textBubble(
+                m,
+                mine,
+                position,
+                child: _bubbleBody(m, mine, marker),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// All of a pile, to open, react to, save or reply to one.
+  Future<void> _openGroup(Msg m) async {
+    final photo = await Navigator.of(context).push(
+      PhotoGridPage.route(
+        roomId: widget.roomId,
+        msg: m,
+        selfUsername: widget.selfUsername,
+        onOpen: (msg, photo) => widget.onOpenMedia?.call(msg, photo),
+        onReact: widget.onReact == null
+            ? null
+            : (msg, photo, emoji) => _react(msg, emoji, photo: photo),
+        onRetry: widget.onRetry,
+      ),
+    );
+    if (photo == null || !mounted) return;
+    final live = m.liveIn(ref.read(messageStoreProvider(widget.roomId)));
+    if (live != null) _startReply(live, photo: photo);
+  }
 
   Widget _bubbleContent(
     Msg m,
@@ -2246,32 +2506,10 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     if (m.attachment != null) {
       final att = m.attachment!;
       // Voice memos read as a chat bubble (same background + tail as text),
-      // with the player inside; images keep their edge-to-edge media tile.
+      // with the player inside.
       if (att.isAudio) return _audioBubble(m, mine, position, marker, att);
-      return _side(
-        m,
-        mine,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 2),
-          child: _MediaBubble(
-            msg: m,
-            isMe: mine,
-            marker: marker,
-            captionHighlights: searchMatchRanges(m.body, _searchQueryFor(m)),
-            captionHighlightStyle: _searchMarkFor(m),
-            onOpen: () => widget.onOpenAttachment?.call(att),
-            replyBanner: m.replyTo == null
-                ? null
-                : _replyQuoteBanner(m, onUserBubble: mine),
-          ),
-        ),
-      );
+      return _mediaMessage(m, mine, position, marker);
     }
-    // Cap the bubble so there's always a gutter on the opposite side, like
-    // iMessage/Telegram. A fixed 480 never bites on a phone, so fall back to a
-    // fraction of the viewport; the 480 ceiling keeps desktop bubbles sane.
-    final viewportFraction = MediaQuery.sizeOf(context).width * 0.78;
-    final maxBubbleWidth = viewportFraction < 480 ? viewportFraction : 480.0;
     final showSenderLabel = !mine && widget.room.members.length >= 3;
     // iMessage-style "jumbomoji": a message of just 1–3 emoji renders large and
     // bubble-less, with a single emoji biggest and shrinking toward three. 4+
@@ -2312,11 +2550,6 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         ),
       );
     }
-    final bubbleColor = mine
-        ? context.palette.bubbleUserBg
-        : context.palette.bubblePartnerBg;
-    // No outline on mine; a faint edge on the partner's pale bubble (#87).
-    final bubbleBorder = mine ? null : context.palette.bubblePartnerEdge;
     return _side(
       m,
       mine,
@@ -2340,36 +2573,57 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
                 ),
               ),
             ),
-          Container(
-            constraints: BoxConstraints(maxWidth: maxBubbleWidth),
-            child: CustomPaint(
-              key: Key('bubble-bg-${m.clientMsgId ?? m.id}'),
-              painter: BubbleBackground(
-                color: bubbleColor,
-                border: bubbleBorder,
-                mine: mine,
-                tail: position.hasTail,
-                radius: BubbleBackground.cornersFor(position, mine: mine),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 10,
-                ),
-                child: m.replyTo == null
-                    ? _bubbleBody(m, mine, marker)
-                    : Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _replyQuoteBanner(m, onUserBubble: mine),
-                          _bubbleBody(m, mine, marker),
-                        ],
-                      ),
-              ),
-            ),
+          _textBubble(
+            m,
+            mine,
+            position,
+            child: m.replyTo == null
+                ? _bubbleBody(m, mine, marker)
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _replyQuoteBanner(m, onUserBubble: mine),
+                      _bubbleBody(m, mine, marker),
+                    ],
+                  ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// The bubble behind a text message or a photo's caption.
+  Widget _textBubble(
+    Msg m,
+    bool mine,
+    RunPosition position, {
+    required Widget child,
+  }) {
+    // Cap the bubble so there's always a gutter on the opposite side, like
+    // iMessage/Telegram. A fixed 480 never bites on a phone, so fall back to a
+    // fraction of the viewport; the 480 ceiling keeps desktop bubbles sane.
+    final viewportFraction = MediaQuery.sizeOf(context).width * 0.78;
+    final maxBubbleWidth = viewportFraction < 480 ? viewportFraction : 480.0;
+    return Container(
+      constraints: BoxConstraints(maxWidth: maxBubbleWidth),
+      child: CustomPaint(
+        key: Key('bubble-bg-${m.clientMsgId ?? m.id}'),
+        painter: BubbleBackground(
+          color: mine
+              ? context.palette.bubbleUserBg
+              : context.palette.bubblePartnerBg,
+          // No outline on mine; a faint edge on the partner's pale bubble
+          // (#87).
+          border: mine ? null : context.palette.bubblePartnerEdge,
+          mine: mine,
+          tail: position.hasTail,
+          radius: BubbleBackground.cornersFor(position, mine: mine),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: child,
+        ),
       ),
     );
   }
@@ -2849,7 +3103,6 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
           children: [
             if (_editingId != null) _editBanner(),
             if (_replyDraft != null) _replyBanner(),
-            if (staged.isNotEmpty) _stagingTray(staged),
             // Scope recorder-driven rebuilds (timer + live waveform fire
             // ~15×/sec) to the composer only, so the message list isn't
             // re-sorted/re-itemized on every tick while recording.
@@ -2864,6 +3117,7 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
                   // the field grows, instead of drifting to the vertical center.
                   Expanded(
                     child: ClipRRect(
+                      key: const Key('composer-box'),
                       borderRadius: BorderRadius.circular(22),
                       child: BackdropFilter(
                         // Apple-style material: blur the messages behind, then
@@ -2895,89 +3149,116 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
                               _recorder.state == RecorderState.recording ||
                                   _recorder.state == RecorderState.locked
                               ? _recordingStrip()
-                              : Row(
-                                  crossAxisAlignment: CrossAxisAlignment.end,
+                              : Column(
+                                  mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    if (widget.onPickMedia != null)
-                                      IconButton(
-                                        key: const Key('composer-attach'),
-                                        onPressed: _pickMedia,
-                                        icon: Icon(
-                                          Icons.attach_file,
-                                          color: context.palette.textMuted,
-                                          size: 22,
-                                        ),
-                                        tooltip: 'Attach a photo or video',
+                                    if (staged.isNotEmpty)
+                                      StagedMediaStrip(
+                                        items: staged,
+                                        onRemove: _removeStaged,
                                       ),
-                                    Expanded(
-                                      child: Shortcuts(
-                                        shortcuts: shortcuts,
-                                        child: Actions(
-                                          actions: {
-                                            _SendIntent:
-                                                CallbackAction<_SendIntent>(
-                                                  onInvoke: (_) {
-                                                    _submitFromIntent();
-                                                    return null;
-                                                  },
-                                                ),
-                                          },
-                                          child: TextField(
-                                            key: const Key('composer'),
-                                            controller: _controller,
-                                            focusNode: _composerFocus,
-                                            onChanged: _onComposerChanged,
-                                            // Match the bubble body (~17pt) so
-                                            // what you type is the size it sends
-                                            // at.
-                                            style: TextStyle(
-                                              fontSize: _bodyFontSize,
-                                              color:
-                                                  context.palette.textPrimary,
+                                    // Keyed: the strip coming and going above
+                                    // must not rebuild the field and drop the
+                                    // keyboard.
+                                    Row(
+                                      key: const Key('composer-row'),
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.end,
+                                      children: [
+                                        if (widget.onPickMedia != null)
+                                          IconButton(
+                                            key: const Key('composer-attach'),
+                                            onPressed: _pickMedia,
+                                            icon: Icon(
+                                              Icons.attach_file,
+                                              color: context.palette.textMuted,
+                                              size: 22,
                                             ),
-                                            minLines: 1,
-                                            maxLines: 10,
-                                            keyboardType:
-                                                TextInputType.multiline,
-                                            textInputAction:
-                                                TextInputAction.newline,
-                                            // Match iMessage/Telegram: capitalize
-                                            // the first letter of each sentence.
-                                            textCapitalization:
-                                                TextCapitalization.sentences,
-                                            decoration: InputDecoration(
-                                              isDense: true,
-                                              hintText: 'Message',
-                                              hintStyle: TextStyle(
-                                                color:
-                                                    context.palette.textMuted,
-                                              ),
-                                              border: InputBorder.none,
-                                              // Lead padding only when the attach
-                                              // button isn't there to provide it.
-                                              contentPadding:
-                                                  EdgeInsets.fromLTRB(
-                                                    widget.onPickMedia != null
-                                                        ? 0
-                                                        : 16,
-                                                    11,
-                                                    16,
-                                                    11,
+                                            tooltip: 'Attach a photo or video',
+                                          ),
+                                        Expanded(
+                                          child: Shortcuts(
+                                            shortcuts: shortcuts,
+                                            child: Actions(
+                                              actions: {
+                                                _SendIntent:
+                                                    CallbackAction<_SendIntent>(
+                                                      onInvoke: (_) {
+                                                        _submitFromIntent();
+                                                        return null;
+                                                      },
+                                                    ),
+                                              },
+                                              child: TextField(
+                                                key: const Key('composer'),
+                                                controller: _controller,
+                                                focusNode: _composerFocus,
+                                                onChanged: _onComposerChanged,
+                                                // Match the bubble body (~17pt) so
+                                                // what you type is the size it sends
+                                                // at.
+                                                style: TextStyle(
+                                                  fontSize: _bodyFontSize,
+                                                  color: context
+                                                      .palette
+                                                      .textPrimary,
+                                                ),
+                                                minLines: 1,
+                                                maxLines: 10,
+                                                keyboardType:
+                                                    TextInputType.multiline,
+                                                textInputAction:
+                                                    TextInputAction.newline,
+                                                // Match iMessage/Telegram: capitalize
+                                                // the first letter of each sentence.
+                                                textCapitalization:
+                                                    TextCapitalization
+                                                        .sentences,
+                                                decoration: InputDecoration(
+                                                  isDense: true,
+                                                  hintText: staged.isEmpty
+                                                      ? 'Message'
+                                                      : 'Add comment or Send',
+                                                  hintStyle: TextStyle(
+                                                    color: context
+                                                        .palette
+                                                        .textMuted,
                                                   ),
+                                                  border: InputBorder.none,
+                                                  // Lead padding only when the attach
+                                                  // button isn't there to provide it.
+                                                  contentPadding:
+                                                      EdgeInsets.fromLTRB(
+                                                        widget.onPickMedia !=
+                                                                null
+                                                            ? 0
+                                                            : 16,
+                                                        11,
+                                                        16,
+                                                        11,
+                                                      ),
+                                                ),
+                                              ),
                                             ),
                                           ),
                                         ),
-                                      ),
+                                        _loveTapSlot(staged),
+                                        if (staged.isNotEmpty)
+                                          _boxedSendButton(),
+                                      ],
                                     ),
-                                    _loveTapSlot(staged),
                                   ],
                                 ),
                         ),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  _trailingButton(staged),
+                  // With photos waiting, Send is inside the box instead.
+                  if (staged.isEmpty ||
+                      _recorder.state != RecorderState.idle) ...[
+                    const SizedBox(width: 8),
+                    _trailingButton(staged),
+                  ],
                 ],
               ),
             ),
@@ -3073,7 +3354,42 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
         child: const SizedBox(
           width: 44,
           height: 44,
-          child: Icon(Icons.arrow_upward, color: Colors.white, size: 22),
+          child: Icon(
+            Icons.arrow_upward,
+            color: Colors.white,
+            size: 22,
+            semanticLabel: 'Send',
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Send inside the message box, for when photos are waiting in it: a small
+  /// capsule like iMessage's, in a 44pt tall target.
+  Widget _boxedSendButton() {
+    return Semantics(
+      button: true,
+      label: 'Send',
+      child: GestureDetector(
+        key: const Key('composer-send'),
+        behavior: HitTestBehavior.opaque,
+        onTap: () => _handleSubmit(_controller.text),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(4, 7, 7, 7),
+          child: Container(
+            width: 42,
+            height: 30,
+            decoration: BoxDecoration(
+              color: context.palette.accentUser,
+              borderRadius: BorderRadius.circular(15),
+            ),
+            child: const Icon(
+              Icons.arrow_upward,
+              color: Colors.white,
+              size: 20,
+            ),
+          ),
         ),
       ),
     );
@@ -3290,22 +3606,6 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
       ),
     );
   }
-
-  Widget _stagingTray(List<StagedAttachment> staged) {
-    return Container(
-      key: const Key('staging-tray'),
-      height: 76,
-      margin: const EdgeInsets.only(bottom: 8),
-      alignment: Alignment.centerLeft,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: staged.length,
-        separatorBuilder: (_, _) => const SizedBox(width: 8),
-        itemBuilder: (_, i) =>
-            _StagedChip(item: staged[i], onRemove: () => _removeStaged(i)),
-      ),
-    );
-  }
 }
 
 /// A tappable link-preview card under a message: optional banner image, then
@@ -3447,737 +3747,6 @@ class _LinkPreviewCardState extends State<_LinkPreviewCard> {
   }
 }
 
-/// Full-screen overlay holding the floating quick-reaction bar. A transparent
-/// layer behind it dismisses on tap-outside; the bar scales + fades in from the
-/// anchored bubble, Telegram style.
-class _ReactionBarOverlay extends StatefulWidget {
-  const _ReactionBarOverlay({
-    required this.anchor,
-    required this.timestamp,
-    required this.selected,
-    required this.showReactions,
-    required this.onPick,
-    required this.onMore,
-    required this.onReply,
-    required this.onCopy,
-    required this.onEdit,
-    required this.onDelete,
-    required this.deleteLabel,
-    required this.onDeleteForMe,
-    required this.onSaveMedia,
-    required this.onDismiss,
-  });
-  final Offset anchor;
-
-  /// The message's full date + time, shown as the actions panel's header (the
-  /// in-bubble stamp is hh:mm only).
-  final String timestamp;
-  final String? selected;
-  final bool showReactions;
-  final void Function(String emoji) onPick;
-  final VoidCallback onMore;
-  final VoidCallback? onReply;
-  final VoidCallback? onCopy;
-  final VoidCallback? onEdit;
-  final VoidCallback? onDelete;
-
-  /// "Unsend" when [onDelete] removes a confirmed message for both of us,
-  /// "Delete" when it cancels a send that never left this phone.
-  final String deleteLabel;
-  final VoidCallback? onDeleteForMe;
-  final VoidCallback? onSaveMedia;
-  final VoidCallback onDismiss;
-
-  @override
-  State<_ReactionBarOverlay> createState() => _ReactionBarOverlayState();
-}
-
-class _ReactionBarOverlayState extends State<_ReactionBarOverlay>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 160),
-  )..forward();
-
-  @override
-  void dispose() {
-    _c.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final size = MediaQuery.sizeOf(context);
-    final padding = MediaQuery.paddingOf(context);
-    const menuWidth = 296.0;
-    const reactionRow = 48.0 + 8.0; // bar + gap below it
-    final actionCount = _actionCount;
-    // The panel always shows (the timestamp header is always there).
-    final actionsHeight =
-        _timestampHeight +
-        (actionCount == 0 ? 0.0 : 1.0) +
-        actionCount * 44.0 +
-        8.0;
-    final totalHeight =
-        (widget.showReactions ? reactionRow : 0.0) + actionsHeight;
-    final left = (widget.anchor.dx - menuWidth / 2).clamp(
-      8.0,
-      size.width - menuWidth - 8.0,
-    );
-    // Prefer sitting just above the press point; if that would clip the top,
-    // flip below it. Then clamp so a tall menu never runs off either edge.
-    var top = widget.anchor.dy - totalHeight - 12;
-    if (top < padding.top + 8) top = widget.anchor.dy + 12;
-    top = top.clamp(
-      padding.top + 8,
-      (size.height - totalHeight - padding.bottom - 8).clamp(
-        padding.top + 8,
-        double.infinity,
-      ),
-    );
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: widget.onDismiss,
-          ),
-        ),
-        Positioned(
-          left: left,
-          top: top,
-          child: ScaleTransition(
-            scale: CurvedAnimation(parent: _c, curve: Curves.easeOutBack),
-            alignment: Alignment.topCenter,
-            child: FadeTransition(
-              opacity: _c,
-              child: SizedBox(
-                width: menuWidth,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (widget.showReactions) ...[
-                      _bar(),
-                      const SizedBox(height: 8),
-                    ],
-                    _actions(),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _bar() {
-    return Material(
-      key: const Key('reaction-bar'),
-      elevation: 8,
-      borderRadius: BorderRadius.circular(26),
-      color: context.palette.bgSurface,
-      surfaceTintColor: Colors.transparent,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final e in _quickReactions) _emojiButton(e),
-            _moreButton(),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _actions() {
-    return Material(
-      key: const Key('message-actions'),
-      elevation: 8,
-      borderRadius: BorderRadius.circular(14),
-      color: context.palette.bgSurface,
-      surfaceTintColor: Colors.transparent,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _timestampHeader(),
-            if (_actionCount > 0)
-              Divider(
-                height: 1,
-                color: context.palette.textMuted.withValues(alpha: 0.2),
-              ),
-            if (widget.onReply != null)
-              _actionItem(
-                key: 'action-reply',
-                icon: Icons.reply,
-                label: 'Reply',
-                onTap: widget.onReply!,
-              ),
-            if (widget.onCopy != null)
-              _actionItem(
-                key: 'action-copy',
-                icon: Icons.copy_outlined,
-                label: 'Copy',
-                onTap: widget.onCopy!,
-              ),
-            if (widget.onEdit != null)
-              _actionItem(
-                key: 'action-edit',
-                icon: Icons.edit_outlined,
-                label: 'Edit',
-                onTap: widget.onEdit!,
-              ),
-            if (widget.onSaveMedia != null)
-              _actionItem(
-                key: 'action-save-media',
-                icon: Icons.download_rounded,
-                label: 'Save to Photos',
-                onTap: widget.onSaveMedia!,
-              ),
-            if (widget.onDelete != null)
-              _actionItem(
-                key: 'action-delete',
-                icon: Icons.delete_outline,
-                label: widget.deleteLabel,
-                color: context.palette.warningTone,
-                onTap: widget.onDelete!,
-              ),
-            if (widget.onDeleteForMe != null)
-              _actionItem(
-                key: 'action-delete-for-me',
-                icon: Icons.delete_sweep_outlined,
-                label: 'Delete for Me',
-                color: context.palette.warningTone,
-                onTap: widget.onDeleteForMe!,
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// The timestamp row's text style, spelled out in full (not inherited) so
-  /// [_timestampHeight] can measure exactly what the row renders.
-  TextStyle get _timestampStyle => Theme.of(context).textTheme.bodyMedium!
-      .copyWith(fontSize: 12, color: context.palette.textMuted);
-
-  /// The timestamp row's height: its text measured at the system text size,
-  /// plus padding, never below the 30px it is at the default size. Shared by
-  /// the row and the menu's placement math, so large Dynamic Type neither
-  /// spills the row into the actions nor pushes the menu off screen.
-  double get _timestampHeight {
-    final painter = TextPainter(
-      text: TextSpan(text: widget.timestamp, style: _timestampStyle),
-      textDirection: TextDirection.ltr,
-      textScaler: MediaQuery.textScalerOf(context),
-      maxLines: 1,
-    )..layout();
-    final height = painter.height + 16;
-    painter.dispose();
-    return math.max(30, height);
-  }
-
-  /// How many action rows the panel shows under the timestamp. The single
-  /// source for both the layout height and the divider.
-  int get _actionCount =>
-      (widget.onReply != null ? 1 : 0) +
-      (widget.onCopy != null ? 1 : 0) +
-      (widget.onEdit != null ? 1 : 0) +
-      (widget.onSaveMedia != null ? 1 : 0) +
-      (widget.onDelete != null ? 1 : 0) +
-      (widget.onDeleteForMe != null ? 1 : 0);
-
-  /// Non-interactive first row of the actions panel: when the message was sent.
-  Widget _timestampHeader() {
-    return Container(
-      key: const Key('message-timestamp'),
-      height: _timestampHeight,
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      alignment: Alignment.centerLeft,
-      child: Text(
-        widget.timestamp,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: _timestampStyle,
-      ),
-    );
-  }
-
-  Widget _actionItem({
-    required String key,
-    required IconData icon,
-    required String label,
-    required VoidCallback onTap,
-    Color? color,
-  }) {
-    final c = color ?? context.palette.textPrimary;
-    return InkWell(
-      key: Key(key),
-      onTap: onTap,
-      child: Container(
-        height: 44,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(label, style: TextStyle(fontSize: 16, color: c)),
-            ),
-            Icon(icon, size: 20, color: c),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _emojiButton(String emoji) {
-    final isSelected = emoji == widget.selected;
-    return GestureDetector(
-      onTap: () => widget.onPick(emoji),
-      child: Container(
-        width: 40,
-        height: 40,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: isSelected
-              ? context.palette.accentUser.withValues(alpha: 0.18)
-              : Colors.transparent,
-          shape: BoxShape.circle,
-        ),
-        child: Text(
-          emoji,
-          textAlign: TextAlign.center,
-          style: const TextStyle(
-            fontSize: 24,
-            height: 1.0,
-            leadingDistribution: TextLeadingDistribution.even,
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _moreButton() {
-    return GestureDetector(
-      onTap: widget.onMore,
-      child: Container(
-        width: 40,
-        height: 40,
-        alignment: Alignment.center,
-        child: Icon(Icons.add, color: context.palette.textMuted),
-      ),
-    );
-  }
-}
-
-/// A single staged-media chip in the composer tray: a square preview with a
-/// remove (×) button. Images render their bytes inline; videos extract a poster
-/// frame (async) and overlay a play badge, falling back to a neutral fill while
-/// the frame is being decoded.
-class _StagedChip extends StatefulWidget {
-  const _StagedChip({required this.item, required this.onRemove});
-  final StagedAttachment item;
-  final VoidCallback onRemove;
-
-  @override
-  State<_StagedChip> createState() => _StagedChipState();
-}
-
-class _StagedChipState extends State<_StagedChip> {
-  Future<Uint8List?>? _poster;
-
-  @override
-  void initState() {
-    super.initState();
-    final path = widget.item.videoPath;
-    if (widget.item.isVideo && path != null) {
-      _poster = _buildPoster(path);
-    }
-  }
-
-  Future<Uint8List?> _buildPoster(String path) async {
-    try {
-      return (await buildVideoThumbnail(path)).jpeg;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: 64,
-      height: 64,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(10),
-            child: SizedBox(width: 64, height: 64, child: _preview()),
-          ),
-          Positioned(
-            top: -6,
-            right: -6,
-            child: GestureDetector(
-              onTap: widget.onRemove,
-              child: Container(
-                decoration: const BoxDecoration(
-                  color: Color(0xCC140C12),
-                  shape: BoxShape.circle,
-                ),
-                padding: const EdgeInsets.all(2),
-                child: const Icon(Icons.close, size: 16, color: Colors.white),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _preview() {
-    if (!widget.item.isVideo) {
-      // Decode at tile resolution, not full-res: the chip is 64pt (~192px on a
-      // 3× screen), so cap the decoded bitmap at 256px. Without this a multi-
-      // pick of large photos decodes each one to a full-resolution RGBA bitmap
-      // (tens of MB apiece) just to paint a thumbnail — a real jetsam path on a
-      // 3 GB iPhone. The raw bytes still ride on the item for send/encrypt.
-      return Image.memory(
-        widget.item.bytes,
-        fit: BoxFit.cover,
-        cacheWidth: 256,
-      );
-    }
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        FutureBuilder<Uint8List?>(
-          future: _poster,
-          builder: (_, snap) => snap.data != null
-              ? Image.memory(snap.data!, fit: BoxFit.cover, cacheWidth: 256)
-              : Container(color: context.palette.bgSurfaceAlt),
-        ),
-        const Center(child: _PlayBadge(size: 26)),
-      ],
-    );
-  }
-}
-
-class _MediaBubble extends StatelessWidget {
-  const _MediaBubble({
-    required this.msg,
-    required this.isMe,
-    required this.marker,
-    required this.onOpen,
-    this.replyBanner,
-    this.captionHighlights = const [],
-    this.captionHighlightStyle,
-  });
-  final Msg msg;
-  final bool isMe;
-  final _Marker? marker;
-  final VoidCallback onOpen;
-
-  /// In-chat search matches in the caption (#96): media match on their caption
-  /// only. Drawn with [captionHighlightStyle] over the caption's style.
-  final List<TextRange> captionHighlights;
-  final TextStyle? captionHighlightStyle;
-
-  /// Telegram-style reply quote, rendered above the media tile inside the same
-  /// bubble. Null when this media isn't a reply.
-  final Widget? replyBanner;
-
-  @override
-  Widget build(BuildContext context) {
-    final d = msg.attachment!;
-    final aspect = (d.width > 0 && d.height > 0) ? d.width / d.height : 4 / 3;
-    final sending = msg.sendStatus == SendStatus.sending;
-    return GestureDetector(
-      onTap: onOpen,
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 240),
-        padding: const EdgeInsets.all(4),
-        decoration: BoxDecoration(
-          color: isMe
-              ? context.palette.bubbleUserBg
-              : context.palette.bubblePartnerBg,
-          borderRadius: BorderRadius.circular(18),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (replyBanner != null)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(2, 1, 2, 5),
-                child: replyBanner,
-              ),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: AspectRatio(
-                aspectRatio: aspect.clamp(0.6, 1.9),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    // Video keeps its poster thumb; a photo loads the full
-                    // decrypted image (thumb shown until it arrives) so the
-                    // tile is sharp rather than an upscaled thumbnail.
-                    d.isVideo
-                        ? _ThumbImage(thumbB64: d.thumbB64)
-                        : _MediaImage(descriptor: d),
-                    if (d.isVideo) const Center(child: _PlayBadge()),
-                    if (sending)
-                      Container(
-                        color: const Color(0x57F4EBEC),
-                        child: const Center(
-                          child: SizedBox(
-                            width: 30,
-                            height: 30,
-                            child: CircularProgressIndicator(strokeWidth: 3),
-                          ),
-                        ),
-                      ),
-                    // Time + read marker, on a scrim over the image bottom-right
-                    // (the spinner already conveys the in-flight state).
-                    if (!sending)
-                      Positioned(
-                        right: 6,
-                        bottom: 6,
-                        child: _MediaMeta(
-                          time: clockTime(
-                            msg.ts.toLocal(),
-                            use24h: MediaQuery.alwaysUse24HourFormatOf(context),
-                          ),
-                          marker: marker,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-            // Caption (the message sent with the media) renders under the tile,
-            // keeping the photo + words in one bubble.
-            if (msg.body.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(6, 6, 4, 2),
-                child: Text.rich(
-                  TextSpan(
-                    children: [
-                      for (final piece in splitByRanges(
-                        msg.body,
-                        0,
-                        captionHighlights,
-                      ))
-                        TextSpan(
-                          text: piece.text,
-                          style: piece.marked ? captionHighlightStyle : null,
-                        ),
-                    ],
-                  ),
-                  style: TextStyle(
-                    color: isMe
-                        ? context.palette.bubbleUserText
-                        : context.palette.textPrimary,
-                    fontSize: 15,
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// A small time + read-marker chip on a dark scrim, sat over a media tile's
-/// bottom-right corner so the timestamp and hearts read against any image.
-class _MediaMeta extends StatelessWidget {
-  const _MediaMeta({required this.time, required this.marker});
-  final String time;
-  final _Marker? marker;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-      decoration: BoxDecoration(
-        color: const Color(0x73000000),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(time, style: const TextStyle(fontSize: 10, color: Colors.white)),
-          if (marker != null) ...[
-            const SizedBox(width: 4),
-            _ConversationPageState._markerWidget(marker!),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-/// Decodes + decrypts the inline thumb (FutureBuilder; tiny, fast).
-class _ThumbImage extends StatefulWidget {
-  const _ThumbImage({required this.thumbB64});
-  final String thumbB64;
-  @override
-  State<_ThumbImage> createState() => _ThumbImageState();
-}
-
-class _ThumbImageState extends State<_ThumbImage> {
-  late final Future<Uint8List> _bytes = decodeThumb(widget.thumbB64);
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<Uint8List>(
-      future: _bytes,
-      builder: (_, snap) {
-        if (snap.hasData) {
-          return Image.memory(
-            snap.data!,
-            fit: BoxFit.cover,
-            gaplessPlayback: true,
-            // The thumb is still upscaled into the tile; medium filtering
-            // smooths that far better than the default (nearest-ish).
-            filterQuality: FilterQuality.medium,
-          );
-        }
-        return Container(color: context.palette.bgSurfaceAlt);
-      },
-    );
-  }
-}
-
-/// A photo tile: shows the tiny inline thumb instantly as a placeholder, then
-/// fetches + decrypts the full image (disk-cached by [fetchAndDecrypt]) and
-/// cross-fades it in so the tile is crisp instead of an upscaled thumbnail —
-/// the same placeholder-then-full pattern WhatsApp/Telegram use. The full
-/// bytes never leave E2EE: they're pulled from the blob store with the
-/// per-file key already in the (decrypted) descriptor.
-class _MediaImage extends ConsumerStatefulWidget {
-  const _MediaImage({required this.descriptor});
-  final AttachmentDescriptor descriptor;
-  @override
-  ConsumerState<_MediaImage> createState() => _MediaImageState();
-}
-
-class _MediaImageState extends ConsumerState<_MediaImage> {
-  // Decrypted full-res files, cached across rebuilds/scroll by blob key so a
-  // tile that scrolls off and back doesn't re-read from disk.
-  static final Map<String, File> _fileCache = {};
-  File? _file;
-  bool _loading = false;
-
-  // A fetch failed and we've stopped auto-retrying. Without this, every
-  // `liveConnectionProvider` rebuild after a failure re-issued a network +
-  // decrypt for the tile, hammering a flaky connection. Cleared only by an
-  // explicit tap (see [_retry]).
-  bool _failed = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _file = _fileCache[widget.descriptor.blobKey];
-  }
-
-  Future<void> _load(LiveConnection conn) async {
-    try {
-      final file = await fetchAndDecrypt(
-        conn: conn,
-        descriptor: widget.descriptor,
-      );
-      _fileCache[widget.descriptor.blobKey] = file;
-      if (mounted) setState(() => _file = file);
-    } catch (_) {
-      // Stop the auto-retry loop: leave the thumb placeholder and wait for an
-      // explicit tap rather than re-fetching on every rebuild.
-      if (mounted) setState(() => _failed = true);
-      _loading = false;
-    }
-  }
-
-  void _retry() {
-    if (_file != null) return;
-    setState(() {
-      _failed = false;
-      _loading = false;
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    // Watch the socket so the fetch fires as soon as it's ready — reading it
-    // once in initState raced the connection and could strand the tile on the
-    // low-res thumb forever. A prior failure pins us on the placeholder until
-    // the user taps to retry.
-    if (_file == null && !_loading && !_failed) {
-      final conn = ref.watch(liveConnectionProvider).asData?.value;
-      if (conn != null) {
-        _loading = true;
-        WidgetsBinding.instance.addPostFrameCallback((_) => _load(conn));
-      }
-    }
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 200),
-      child: _file == null
-          ? GestureDetector(
-              onTap: _failed ? _retry : null,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  _ThumbImage(thumbB64: widget.descriptor.thumbB64),
-                  if (_failed)
-                    const ColoredBox(
-                      color: Color(0x40000000),
-                      child: Center(
-                        child: Icon(
-                          Icons.refresh,
-                          color: Colors.white,
-                          size: 28,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            )
-          : Image.file(
-              _file!,
-              key: ValueKey(widget.descriptor.blobKey),
-              fit: BoxFit.cover,
-              gaplessPlayback: true,
-              filterQuality: FilterQuality.medium,
-              // Cap the decoded bitmap; the tile is small, so 1080px wide is
-              // plenty sharp without holding a full-resolution image in memory.
-              cacheWidth: 1080,
-            ),
-    );
-  }
-}
-
-class _PlayBadge extends StatelessWidget {
-  const _PlayBadge({this.size = 52});
-  final double size;
-  @override
-  Widget build(BuildContext context) => Container(
-    width: size,
-    height: size,
-    decoration: BoxDecoration(
-      color: const Color(0x6B140C12),
-      shape: BoxShape.circle,
-      border: Border.all(color: const Color(0xBFFFFFFF), width: 1.5),
-    ),
-    child: Icon(
-      Icons.play_arrow_rounded,
-      color: Colors.white,
-      size: size * 0.58,
-    ),
-  );
-}
-
 /// One-shot "pop" for a newly-arrived message: a quick scale-up from the
 /// bubble's own bottom corner plus a fade. Runs once on first build of the
 /// subtree — [TweenAnimationBuilder] fires when the end value first appears and
@@ -4226,7 +3795,10 @@ class _SwipeToReply extends StatefulWidget {
   });
 
   final bool mine;
-  final VoidCallback onReply;
+
+  /// Null switches the swipe off without changing the widgets below, which
+  /// would lose their state (and make a photo blink) when it is switched on.
+  final VoidCallback? onReply;
   final Widget child;
 
   @override
@@ -4255,7 +3827,7 @@ class _SwipeToReplyState extends State<_SwipeToReply> {
   }
 
   void _end(DragEndDetails _) {
-    if (_armed) widget.onReply();
+    if (_armed) widget.onReply?.call();
     setState(() {
       _dx = 0;
       _armed = false;
@@ -4282,8 +3854,8 @@ class _SwipeToReplyState extends State<_SwipeToReply> {
         ),
         GestureDetector(
           behavior: HitTestBehavior.translucent,
-          onHorizontalDragUpdate: _update,
-          onHorizontalDragEnd: _end,
+          onHorizontalDragUpdate: widget.onReply == null ? null : _update,
+          onHorizontalDragEnd: widget.onReply == null ? null : _end,
           child: AnimatedContainer(
             // Snap back smoothly on release (_dx → 0); track the finger live.
             duration: _dx == 0

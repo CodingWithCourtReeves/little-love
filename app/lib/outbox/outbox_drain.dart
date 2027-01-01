@@ -3,9 +3,12 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
+import '../conversation/message_store.dart';
 import '../diagnostics/crash_reporting.dart';
 import '../wire/frames.dart';
 import '../wire/live_connection.dart';
+import '../wire/message.dart';
+import 'outbox_refusal.dart';
 import 'outbox_store.dart';
 
 typedef OutboxSend =
@@ -25,10 +28,17 @@ typedef OutboxSend =
 /// WS-data cycle (the provider rebuilds on every `liveConnectionProvider`
 /// transition), so on reconnect everything is eligible again.
 class OutboxDrain {
-  OutboxDrain({required this.store, required this.send});
+  OutboxDrain({
+    required this.store,
+    required this.send,
+    required this.messages,
+  });
 
   final OutboxStore store;
   final OutboxSend send;
+
+  /// The bubbles, to keep in step with a send that is refused or re-sent.
+  final MessageStore Function(String roomId) messages;
 
   Future<void>? _inflight;
   final Set<String> _sentThisCycle = <String>{};
@@ -43,14 +53,33 @@ class OutboxDrain {
   }
 
   /// Iterates pending rows in order and stops at the first transport error.
+  /// A row that is too large fails here instead: the server would refuse it,
+  /// and one that predates naming the refused message wouldn't say which.
   /// Public for tests.
   Future<void> runOnce() async {
     final rows = await store.pending();
     for (final row in rows) {
       if (_sentThisCycle.contains(row.clientMsgId)) continue;
+      if (row.tooLarge) {
+        _sentThisCycle.add(row.clientMsgId);
+        await refuseOutboxSend(
+          store: store,
+          messages: messages,
+          clientMsgId: row.clientMsgId,
+          code: 'BodyTooLarge',
+        );
+        continue;
+      }
       try {
         send(row.roomId, row.bodies, row.clientMsgId);
         _sentThisCycle.add(row.clientMsgId);
+        // In flight again, so no longer "tap to retry": the server doesn't
+        // dedupe, and a tap now would deliver it twice.
+        if (row.refused) {
+          messages(
+            row.roomId,
+          ).updateStatus(row.clientMsgId, SendStatus.sending);
+        }
         await store.markAttempt(row.clientMsgId);
       } catch (e, st) {
         await store.markAttempt(row.clientMsgId, error: e.toString());
@@ -82,6 +111,11 @@ final outboxDrainProvider = Provider<OutboxDrain>((ref) {
   final store = ref.watch(outboxStoreProvider).valueOrNull;
   final connAsync = ref.watch(liveConnectionProvider);
   final conn = connAsync.valueOrNull;
+  // Through the container: a drain can still be running when this provider is
+  // due a rebuild, and [ref] refuses reads then.
+  final container = ref.container;
+  MessageStore messages(String roomId) =>
+      container.read(messageStoreProvider(roomId).notifier);
 
   if (store == null) {
     return OutboxDrain(
@@ -89,6 +123,7 @@ final outboxDrainProvider = Provider<OutboxDrain>((ref) {
       send: (_, _, _) {
         throw StateError('outbox store not ready');
       },
+      messages: messages,
     );
   }
 
@@ -104,6 +139,7 @@ final outboxDrainProvider = Provider<OutboxDrain>((ref) {
         ).toJson(),
       );
     },
+    messages: messages,
   );
 
   if (conn != null) {

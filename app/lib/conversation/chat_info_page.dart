@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../attachment/attachment_descriptor.dart';
 import '../calling/call_controller.dart';
 import '../channel/channel_picture.dart';
 import '../channel/channel_picture_provider.dart';
@@ -18,7 +17,6 @@ import '../theme/love_toast.dart';
 import '../wallpaper/wallpaper_controller.dart';
 import '../wallpaper/wallpaper_screen.dart';
 import '../wallpaper/wallpaper_selection.dart';
-import '../wire/message.dart';
 import 'chat_info_chrome.dart';
 import 'delete_channel_sheet.dart';
 import 'message_store.dart';
@@ -43,7 +41,7 @@ class ChatInfoPage extends ConsumerWidget {
     required this.selfUsername,
     this.onRename,
     this.onChannelPicture,
-    this.onOpenAttachment,
+    this.onOpenMedia,
     this.onDeleteChannel,
   });
 
@@ -66,7 +64,7 @@ class ChatInfoPage extends ConsumerWidget {
 
   /// Opens a shared photo or video in the chat's viewer (the conversation's
   /// own callback, passed through). Null leaves the thumbnails display-only.
-  final void Function(AttachmentDescriptor descriptor)? onOpenAttachment;
+  final OpenMediaCallback? onOpenMedia;
 
   /// Pops [ChatInfoResult.searchInChat] from the Search tile, so the chat
   /// beneath enters search mode; pops null on a plain back.
@@ -75,7 +73,7 @@ class ChatInfoPage extends ConsumerWidget {
     required String selfUsername,
     void Function(String newName)? onRename,
     Future<void> Function(ChannelPictureChoice choice)? onChannelPicture,
-    void Function(AttachmentDescriptor descriptor)? onOpenAttachment,
+    OpenMediaCallback? onOpenMedia,
     Future<DeleteChannelOutcome> Function()? onDeleteChannel,
   }) => MaterialPageRoute<ChatInfoResult>(
     builder: (_) => ChatInfoPage(
@@ -83,7 +81,7 @@ class ChatInfoPage extends ConsumerWidget {
       selfUsername: selfUsername,
       onRename: onRename,
       onChannelPicture: onChannelPicture,
-      onOpenAttachment: onOpenAttachment,
+      onOpenMedia: onOpenMedia,
       onDeleteChannel: onDeleteChannel,
     ),
   );
@@ -155,12 +153,12 @@ class ChatInfoPage extends ConsumerWidget {
   /// "Photos and videos 48" (with the newest four as a strip), "Voice messages
   /// 12", "Links 9". Each row opens the [SharedMediaPage] on its kind.
   Widget _sharedSection(BuildContext context, SharedContent shared) {
-    String count(List<Msg> l) => l.isEmpty ? 'None' : '${l.length}';
+    String count(List<Object> l) => l.isEmpty ? 'None' : '${l.length}';
     void open(int tab) => Navigator.of(context).push(
       SharedMediaPage.route(
         room: room,
         initialTab: tab,
-        onOpenAttachment: onOpenAttachment,
+        onOpenMedia: onOpenMedia,
       ),
     );
     final strip = shared.media.take(4).toList();
@@ -193,11 +191,12 @@ class ChatInfoPage extends ConsumerWidget {
                                   borderRadius: BorderRadius.circular(8),
                                   child: SharedMediaTile(
                                     key: sharedTileKey(strip[i]),
-                                    descriptor: strip[i].attachment!,
-                                    onTap: onOpenAttachment == null
+                                    descriptor: strip[i].item,
+                                    onTap: onOpenMedia == null
                                         ? null
-                                        : () => onOpenAttachment!(
-                                            strip[i].attachment!,
+                                        : () => onOpenMedia!(
+                                            strip[i].msg,
+                                            strip[i].index,
                                           ),
                                   ),
                                 )

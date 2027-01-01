@@ -3,6 +3,35 @@ import 'dart:typed_data';
 
 import 'file_crypto.dart';
 
+/// An encrypted file in the bucket, with what it takes to open it.
+class EncryptedBlob {
+  const EncryptedBlob({
+    required this.blobKey,
+    required this.keyB64,
+    required this.nonceB64,
+  });
+
+  final String blobKey;
+  final String keyB64;
+  final String nonceB64;
+
+  Map<String, Object?> toJson() => {
+    'blob_key': blobKey,
+    'key': keyB64,
+    'nonce': nonceB64,
+  };
+
+  factory EncryptedBlob.fromJson(Map<String, Object?> j) => EncryptedBlob(
+    blobKey: j['blob_key'] as String,
+    keyB64: j['key'] as String,
+    nonceB64: j['nonce'] as String,
+  );
+}
+
+/// Starts the key of a file that is only on this phone so far (see
+/// `media_uploader.dart`). The server's keys are ULIDs, so they can't.
+const localBlobPrefix = 'local-';
+
 /// The `kind:"file"` payload carried inside the per-recipient encrypted message
 /// body (spec §3). Holds the per-file content key + metadata + an inline
 /// encrypted thumbnail. Full file bytes live in R2 under [blobKey].
@@ -19,6 +48,7 @@ class AttachmentDescriptor {
     required this.durationMs,
     required this.thumbB64,
     this.waveform,
+    this.preview,
   });
 
   final String blobKey;
@@ -37,6 +67,38 @@ class AttachmentDescriptor {
   /// encrypted descriptor, so no separate blob is needed.
   final List<int>? waveform;
 
+  /// A screen-sized JPEG of a photo or video, as a bucket file of its own, so
+  /// the chat is sharp without the message carrying the bytes. Null for audio
+  /// and for messages from before previews had their own file; those show
+  /// [thumbB64].
+  final EncryptedBlob? preview;
+
+  /// Still waiting to be uploaded, from this phone.
+  bool get isLocal => blobKey.startsWith(localBlobPrefix);
+
+  /// [preview] as a file that can be fetched and cached like any other.
+  AttachmentDescriptor? get previewFile =>
+      preview == null ? null : _asFile(preview!);
+
+  /// Where a local item's preview goes. It exists before [preview] is set.
+  static EncryptedBlob localPreviewOf(String blobKey) =>
+      EncryptedBlob(blobKey: '$blobKey-preview', keyB64: '', nonceB64: '');
+
+  AttachmentDescriptor get localPreviewFile => _asFile(localPreviewOf(blobKey));
+
+  AttachmentDescriptor _asFile(EncryptedBlob blob) => AttachmentDescriptor(
+    blobKey: blob.blobKey,
+    contentKeyB64: blob.keyB64,
+    nonceB64: blob.nonceB64,
+    mime: 'image/jpeg',
+    filename: '',
+    size: 0,
+    width: width,
+    height: height,
+    durationMs: null,
+    thumbB64: thumbB64,
+  );
+
   bool get isVideo => mime.startsWith('video/');
 
   bool get isAudio => mime.startsWith('audio/');
@@ -53,6 +115,7 @@ class AttachmentDescriptor {
     if (durationMs != null) 'duration_ms': durationMs,
     'thumb': thumbB64,
     if (waveform != null) 'waveform': waveform,
+    if (preview != null) 'preview': preview!.toJson(),
   };
 
   factory AttachmentDescriptor.fromJson(Map<String, Object?> j) {
@@ -76,8 +139,34 @@ class AttachmentDescriptor {
       waveform: (j['waveform'] as List?)
           ?.map((e) => (e as num).toInt())
           .toList(),
+      preview: switch (j['preview']) {
+        final Map<Object?, Object?> p => EncryptedBlob.fromJson(
+          Map<String, Object?>.from(p),
+        ),
+        _ => null,
+      },
     );
   }
+}
+
+/// "7 photos", "2 videos", or "3 items" when a group mixes them. [title]
+/// capitalizes it for a heading.
+String mediaCountLabel(List<AttachmentDescriptor> items, {bool title = false}) {
+  final videos = items.where((d) => d.isVideo).length;
+  final noun = videos == 0
+      ? 'photo'
+      : videos == items.length
+      ? 'video'
+      : 'item';
+  final word = title ? noun[0].toUpperCase() + noun.substring(1) : noun;
+  return '${items.length} $word${items.length == 1 ? '' : 's'}';
+}
+
+/// What VoiceOver calls item [i] of a message: "Photo", or "Video 2 of 3" in a
+/// group.
+String mediaLabel(List<AttachmentDescriptor> items, int i) {
+  final what = items[i].isVideo ? 'Video' : 'Photo';
+  return items.length == 1 ? what : '$what ${i + 1} of ${items.length}';
 }
 
 /// Encrypt a thumbnail JPEG into a self-contained wire string:

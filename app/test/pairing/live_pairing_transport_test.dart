@@ -106,6 +106,35 @@ void main() {
     await h.server.close();
   });
 
+  test('a refused send or upload does not fail a pending invite', () async {
+    final h = await _harness();
+    addTearDown(h.conn.close);
+    final transport = LivePairingTransport(h.conn);
+
+    final fut = transport.createInvite();
+    h.server.add(
+      jsonEncode({
+        'kind': 'Error',
+        'code': 'BodyTooLarge',
+        'client_msg_id': 'cli-1',
+      }),
+    );
+    h.server.add(
+      jsonEncode({'kind': 'Error', 'code': 'Internal', 'request_id': 'up-1'}),
+    );
+    h.server.add(
+      jsonEncode({
+        'kind': 'InviteCreated',
+        'code': 'amber-fern-locket-tide',
+        'qr_png_base64': 'AAAA',
+        'expires_at': '2026-06-09T20:32:00Z',
+      }),
+    );
+    final created = await fut.timeout(const Duration(seconds: 2));
+    expect(created.code, 'amber-fern-locket-tide');
+    await h.server.close();
+  });
+
   test('RoomError from server surfaces as PairingTransportException', () async {
     final h = await _harness();
     addTearDown(h.conn.close);

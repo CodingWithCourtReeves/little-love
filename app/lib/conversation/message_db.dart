@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_sqlcipher/sqflite.dart';
 
 import '../attachment/attachment_descriptor.dart';
+import '../attachment/media_upload.dart';
 import '../channel/channel_picture.dart';
 import '../wire/message.dart';
 import 'composer_draft.dart';
@@ -25,7 +26,7 @@ import 'message_search.dart';
 /// SQLCipher-backed production impl, and a `.test` factory that wraps a plain
 /// ffi [Database] so unit tests skip the native crypto layer.
 abstract class MessageDb {
-  static const schemaVersion = 8;
+  static const schemaVersion = 9;
 
   /// SQLCipher-backed impl living at `<app-support>/messages.db`.
   static Future<MessageDb> open() async {
@@ -67,6 +68,7 @@ abstract class MessageDb {
         reply_to      TEXT,
         channel_update TEXT,
         raw_body      TEXT,
+        album         TEXT,
         PRIMARY KEY (id)
       )
     ''');
@@ -92,6 +94,7 @@ abstract class MessageDb {
     await _createFts(db);
     await _createDrafts(db);
     await _createDeletedForMe(db);
+    await _createMediaUploads(db);
   }
 
   static Future<void> onUpgrade(Database db, int oldV, int newV) async {
@@ -164,6 +167,34 @@ abstract class MessageDb {
         'SELECT rowid, body FROM messages WHERE deleted = 0',
       );
     }
+    if (oldV < 9) {
+      // Photos sent together: the JSON-encoded descriptors. Null default, so
+      // existing rows read as not a group. Guarded like v6.
+      final have = (await db.rawQuery(
+        'PRAGMA table_info(messages)',
+      )).map((c) => c['name']).toSet();
+      if (!have.contains('album')) {
+        await db.execute('ALTER TABLE messages ADD COLUMN album TEXT');
+      }
+      await _createMediaUploads(db);
+    }
+  }
+
+  /// Photos still uploading ([MediaUpload]). [body] is the message they will
+  /// become, captions included, so it belongs under SQLCipher and not in the
+  /// outbox.
+  ///
+  /// `IF NOT EXISTS` for the same downgrade reason as [_createDrafts].
+  static Future<void> _createMediaUploads(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS media_uploads (
+        client_msg_id TEXT PRIMARY KEY,
+        room_id       TEXT NOT NULL,
+        created_at    INTEGER NOT NULL,
+        body          TEXT NOT NULL,
+        failed        INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
   }
 
   /// Server ids deleted on this device only ([deleteForMe]). A side table
@@ -280,7 +311,7 @@ abstract class MessageDb {
   /// for seeding [MessageStore.seedDeletedForMe] on hydrate.
   Future<Set<String>> deletedForMeIds();
 
-  /// Rooms with any local data (messages, a sync anchor, a draft). The
+  /// Rooms with any local data (messages, a sync anchor, a draft, an upload). The
   /// reconnect sweep compares this with the server's room list to find
   /// channels deleted while this phone was offline.
   Future<Set<String>> roomIds();
@@ -295,7 +326,12 @@ abstract class MessageDb {
 
   /// Set [username] → [emoji] on [targetId], or remove it when [emoji] is empty.
   /// No-op if the target isn't stored.
-  Future<void> applyReaction(String targetId, String username, String emoji);
+  Future<void> applyReaction(
+    String targetId,
+    String username,
+    String emoji, {
+    int photo = 0,
+  });
 
   /// Apply an edit onto [targetId]: replace its body with [text] and its link
   /// preview with [preview] (null clears it), and flag it edited. Only the author
@@ -336,6 +372,18 @@ abstract class MessageDb {
   /// An empty draft ([ComposerDraft.isEmpty]) deletes the stored one, so a sent
   /// or cleared composer leaves nothing behind.
   Future<void> saveDraft(String roomId, ComposerDraft draft);
+
+  /// Photos still on their way out, oldest first.
+  Future<List<MediaUpload>> uploads();
+
+  Future<void> addUpload(MediaUpload upload);
+
+  /// Save [upload]'s progress. False, and nothing written, when its row is gone:
+  /// it was cancelled, or the account or channel was wiped.
+  Future<bool> updateUpload(MediaUpload upload);
+
+  /// Returns `true` iff a row was deleted.
+  Future<bool> removeUpload(String clientMsgId);
 
   /// Wipe all local state (used on sign-out).
   Future<void> clear();
@@ -396,6 +444,8 @@ class SqliteMessageDb implements MessageDb {
 
   @override
   Future<void> reconcile(String clientMsgId, Msg server) async {
+    // The server has it, so nothing of it is still to upload.
+    await removeUpload(clientMsgId);
     final tomb = await _db.query(
       'tombstones',
       where: 'target_id = ?',
@@ -488,7 +538,8 @@ class SqliteMessageDb implements MessageDb {
   Future<Set<String>> roomIds() async {
     final rows = await _db.rawQuery(
       'SELECT room_id FROM messages UNION SELECT room_id FROM room_sync '
-      'UNION SELECT room_id FROM drafts',
+      'UNION SELECT room_id FROM drafts '
+      'UNION SELECT room_id FROM media_uploads',
     );
     return {for (final r in rows) r['room_id'] as String};
   }
@@ -497,7 +548,7 @@ class SqliteMessageDb implements MessageDb {
   Future<List<AttachmentDescriptor>> purgeRoom(String roomId) async {
     final attached = await _db.query(
       'messages',
-      columns: ['attachment', 'channel_update'],
+      columns: ['attachment', 'album', 'channel_update'],
       where:
           'room_id = ? AND '
           '(attachment IS NOT NULL OR channel_update IS NOT NULL)',
@@ -507,12 +558,17 @@ class SqliteMessageDb implements MessageDb {
     // decrypted copy cached on disk.
     final descriptors = [
       for (final r in attached) ...[
-        if (r['attachment'] case final String a)
+        // A group's first photo is also its `attachment`.
+        if (r['album'] case final String a)
+          ..._decodeAlbum(a)
+        else if (r['attachment'] case final String a)
           AttachmentDescriptor.fromJson(jsonDecode(a) as Map<String, Object?>),
         if (_decodeChannelUpdate(r['channel_update'])?.picture
             case PhotoPicture(:final descriptor))
           descriptor,
       ],
+      for (final u in await uploads())
+        if (u.roomId == roomId) ...u.items,
     ];
     await _db.transaction((txn) async {
       // An unsent row (deleted = 1) already left the FTS index through the
@@ -540,6 +596,11 @@ class SqliteMessageDb implements MessageDb {
       await txn.delete('messages', where: 'room_id = ?', whereArgs: [roomId]);
       await txn.delete('room_sync', where: 'room_id = ?', whereArgs: [roomId]);
       await txn.delete('drafts', where: 'room_id = ?', whereArgs: [roomId]);
+      await txn.delete(
+        'media_uploads',
+        where: 'room_id = ?',
+        whereArgs: [roomId],
+      );
     });
     return descriptors;
   }
@@ -555,8 +616,10 @@ class SqliteMessageDb implements MessageDb {
   Future<void> applyReaction(
     String targetId,
     String username,
-    String emoji,
-  ) async {
+    String emoji, {
+    int photo = 0,
+  }) async {
+    final key = Msg.reactionKey(username, photo);
     final row = await _db.query(
       'messages',
       where: 'id = ?',
@@ -568,9 +631,9 @@ class SqliteMessageDb implements MessageDb {
         (jsonDecode(row.first['reactions'] as String) as Map<String, Object?>)
             .map((k, v) => MapEntry(k, v as String));
     if (emoji.isEmpty) {
-      reactions.remove(username);
+      reactions.remove(key);
     } else {
-      reactions[username] = emoji;
+      reactions[key] = emoji;
     }
     await _db.update(
       'messages',
@@ -817,7 +880,54 @@ class SqliteMessageDb implements MessageDb {
     await _db.delete('pending_edits');
     await _db.delete('drafts');
     await _db.delete('deleted_for_me');
+    await _db.delete('media_uploads');
   }
+
+  @override
+  Future<List<MediaUpload>> uploads() async {
+    final rows = await _db.query('media_uploads', orderBy: 'created_at, rowid');
+    return [for (final r in rows) ?_uploadOf(r)];
+  }
+
+  static MediaUpload? _uploadOf(Map<String, Object?> r) =>
+      MediaUpload.fromContent(
+        MessageContent.decode(r['body'] as String),
+        clientMsgId: r['client_msg_id'] as String,
+        roomId: r['room_id'] as String,
+        createdAt: DateTime.fromMillisecondsSinceEpoch(
+          r['created_at'] as int,
+          isUtc: true,
+        ),
+        failed: r['failed'] == 1,
+      );
+
+  @override
+  Future<void> addUpload(MediaUpload upload) => _db.insert('media_uploads', {
+    'client_msg_id': upload.clientMsgId,
+    'room_id': upload.roomId,
+    'created_at': upload.createdAt.millisecondsSinceEpoch,
+    'body': upload.content.encode(),
+    'failed': upload.failed ? 1 : 0,
+  });
+
+  @override
+  Future<bool> updateUpload(MediaUpload upload) async =>
+      await _db.update(
+        'media_uploads',
+        {'body': upload.content.encode(), 'failed': upload.failed ? 1 : 0},
+        where: 'client_msg_id = ?',
+        whereArgs: [upload.clientMsgId],
+      ) >
+      0;
+
+  @override
+  Future<bool> removeUpload(String clientMsgId) async =>
+      await _db.delete(
+        'media_uploads',
+        where: 'client_msg_id = ?',
+        whereArgs: [clientMsgId],
+      ) >
+      0;
 
   Future<void> _advanceHwm(String roomId, String id) async {
     await _db.rawInsert(
@@ -839,6 +949,9 @@ class SqliteMessageDb implements MessageDb {
     'attachment': m.attachment == null
         ? null
         : jsonEncode(m.attachment!.toJson()),
+    'album': m.album.isEmpty
+        ? null
+        : jsonEncode([for (final d in m.album) d.toJson()]),
     'link_preview': m.linkPreview == null
         ? null
         : jsonEncode(m.linkPreview!.toJson()),
@@ -850,6 +963,12 @@ class SqliteMessageDb implements MessageDb {
     'channel_update': m.channelUpdate?.encode(),
     'raw_body': m.unsupportedBody,
   };
+
+  static List<AttachmentDescriptor> _decodeAlbum(Object? column) => [
+    if (column != null)
+      for (final d in jsonDecode(column as String) as List)
+        AttachmentDescriptor.fromJson(d as Map<String, Object?>),
+  ];
 
   /// JSON column codec for a [ReplyRef] (message rows and drafts share it).
   static String? _encodeReply(ReplyRef? r) =>
@@ -873,6 +992,7 @@ class SqliteMessageDb implements MessageDb {
         : AttachmentDescriptor.fromJson(
             jsonDecode(r['attachment'] as String) as Map<String, Object?>,
           ),
+    album: _decodeAlbum(r['album']),
     linkPreview: r['link_preview'] == null
         ? null
         : LinkPreview.fromJson(

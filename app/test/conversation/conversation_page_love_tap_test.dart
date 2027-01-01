@@ -92,7 +92,7 @@ Future<void> _pump(
   WidgetTester tester,
   ProviderContainer container, {
   void Function(String text)? onSend,
-  void Function(String targetId, String emoji)? onReact,
+  ReactCallback? onReact,
   void Function(String clientMsgId)? onRetry,
   String? focusMessageId,
   bool reduceMotion = false,
@@ -112,7 +112,7 @@ Future<void> _pump(
           room: _room(),
           selfUsername: 'court',
           onSend: (text, _) => onSend?.call(text),
-          onReact: onReact ?? (_, _) {},
+          onReact: onReact ?? (_, _, _) {},
           onRetry: onRetry,
           focusMessageId: focusMessageId,
         ),
@@ -423,7 +423,7 @@ void main() {
         await _pump(
           tester,
           container,
-          onReact: (id, emoji) {
+          onReact: (id, emoji, _) {
             reacted.add(emoji);
             store.applyReaction(id, 'court', emoji);
           },
@@ -575,7 +575,7 @@ void main() {
           _msg('1', 'court', 'home in 20', reactions: const {'kaitlyn': '😂'}),
         ]);
         final reacted = <String>[];
-        await _pump(tester, container, onReact: (_, e) => reacted.add(e));
+        await _pump(tester, container, onReact: (_, e, _) => reacted.add(e));
 
         await tester.tap(_badge('1'));
         // One frame, well inside the 300ms double-tap timeout: the badge is

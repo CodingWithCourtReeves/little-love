@@ -9,6 +9,7 @@ import 'package:littlelove/channel/channel_picture.dart';
 import 'package:littlelove/channel/channel_update_sender.dart';
 import 'package:littlelove/channel/pending_channel_actions.dart';
 import 'package:littlelove/conversation/incoming_banner_provider.dart';
+import 'package:littlelove/attachment/attachment_descriptor.dart';
 import 'package:littlelove/conversation/message_content.dart';
 import 'package:littlelove/conversation/message_db.dart';
 import 'package:littlelove/conversation/message_store.dart';
@@ -2214,6 +2215,99 @@ void main() {
       return feedback;
     }
 
+    test('photos sent together arrive as one message with one chime', () async {
+      final feedback = _RecordingFeedback();
+      final r = await rig(feedback);
+      const photos = [
+        AttachmentDescriptor(
+          blobKey: 'blob-1',
+          contentKeyB64: 'k',
+          nonceB64: 'n',
+          mime: 'image/jpeg',
+          filename: 'a.jpg',
+          size: 1,
+          width: 4,
+          height: 3,
+          durationMs: null,
+          thumbB64: 't',
+        ),
+        AttachmentDescriptor(
+          blobKey: 'blob-2',
+          contentKeyB64: 'k',
+          nonceB64: 'n',
+          mime: 'image/jpeg',
+          filename: 'b.jpg',
+          size: 1,
+          width: 4,
+          height: 3,
+          durationMs: null,
+          thumbB64: 't',
+        ),
+      ];
+      r.conn.emit(
+        MessageFrame(
+          id: 'm1',
+          roomId: 'room1',
+          from: 'kaitlyn',
+          ts: DateTime.utc(2026, 6, 10, 12, 2),
+          body: await r.seal(
+            const PhotosContent(photos, caption: 'the lake').encode(),
+          ),
+          replayed: false,
+        ),
+      );
+      await pumpUntil(() => feedback.receivedCount > 0);
+      expect(feedback.receivedCount, 1);
+      // The chime comes after the store but may beat the db write.
+      final sw = Stopwatch()..start();
+      while ((await r.db.messagesFor('room1')).length < 2) {
+        if (sw.elapsed > const Duration(seconds: 5)) {
+          throw StateError('the group never reached the db');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+      for (final m in [
+        r.container
+            .read(messageStoreProvider('room1'))
+            .singleWhere((m) => m.id == 'm1'),
+        (await r.db.messagesFor('room1')).singleWhere((m) => m.id == 'm1'),
+      ]) {
+        expect(m.body, 'the lake');
+        expect(m.album.map((d) => d.blobKey), ['blob-1', 'blob-2']);
+      }
+
+      r.conn.emit(
+        MessageFrame(
+          id: 'm2',
+          roomId: 'room1',
+          from: 'kaitlyn',
+          ts: DateTime.utc(2026, 6, 10, 12, 3),
+          body: await r.seal(
+            const ReactionContent(
+              targetId: 'm1',
+              emoji: '😍',
+              photo: 1,
+            ).encode(),
+          ),
+          replayed: false,
+        ),
+      );
+      await pumpUntil(() => feedback.reactionCount > 0);
+      final m = r.container
+          .read(messageStoreProvider('room1'))
+          .singleWhere((m) => m.id == 'm1');
+      expect(m.reactionsOn(1), {'kaitlyn': '😍'});
+      expect(m.reactionsOn(0), isEmpty);
+      while ((await r.db.messagesFor(
+        'room1',
+      )).singleWhere((m) => m.id == 'm1').reactionsOn(1).isEmpty) {
+        if (sw.elapsed > const Duration(seconds: 10)) {
+          throw StateError('the reaction never reached the db');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+    });
+
     test('a live love tap arrives as the heartbeat', () async {
       final feedback = await textCue('❤️');
       expect(feedback.receivedCount, 1);
@@ -3140,6 +3234,57 @@ void main() {
         container.read(messageStoreProvider('room1')).single.sendStatus,
         SendStatus.read,
       );
+    },
+  );
+
+  test(
+    'an error naming a send marks that message failed, and no other',
+    () async {
+      final conn = _FakeConn();
+      final outbox = MemoryOutboxStore();
+      final container = await _container(
+        conn: conn,
+        me: await deriveIdentity(seedA),
+        outbox: outbox,
+      );
+      container.read(roomMessageRouterProvider);
+      final msgs = container.read(messageStoreProvider('room1').notifier);
+      for (final id in ['cli-1', 'cli-2']) {
+        await outbox.enqueue(
+          clientMsgId: id,
+          roomId: 'room1',
+          bodies: {'k': 'ct'},
+        );
+        msgs.add(
+          Msg(
+            id: id,
+            from: 'court',
+            to: 'room1',
+            body: 'hi',
+            ts: DateTime.utc(2027, 1, 1),
+            clientMsgId: id,
+            sendStatus: SendStatus.sending,
+          ),
+        );
+      }
+      SendStatus statusOf(String id) => container
+          .read(messageStoreProvider('room1'))
+          .singleWhere((m) => m.id == id)
+          .sendStatus;
+
+      conn.emit(const RoomErrorFrame(code: 'RateLimited', message: ''));
+      conn.emit(
+        const RoomErrorFrame(
+          code: 'Internal',
+          message: '',
+          clientMsgId: 'cli-2',
+        ),
+      );
+      await pumpUntil(() => statusOf('cli-2') == SendStatus.failed);
+
+      expect(statusOf('cli-1'), SendStatus.sending);
+      // Still there, so "tap to retry" has something to send.
+      expect(await outbox.lookup('cli-2'), isNotNull);
     },
   );
 

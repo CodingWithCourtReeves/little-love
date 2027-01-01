@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../attachment/attachment_descriptor.dart';
 import '../wire/message.dart';
 import 'link_preview.dart';
 
@@ -121,6 +122,7 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
     clientMsgId: base.clientMsgId,
     sendStatus: base.sendStatus,
     attachment: base.attachment,
+    album: base.album,
     linkPreview: preview,
     reactions: base.reactions,
     callOutcome: base.callOutcome,
@@ -132,17 +134,22 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
 
   /// Replace the buffer wholesale (e.g. on initial replay). Validly-tombstoned
   /// and deleted-for-me ids are filtered out so a wholesale reset can't
-  /// resurrect a deleted message.
+  /// resurrect a deleted message. My own sends that aren't confirmed yet stay,
+  /// after [messages]: they are restored from the outbox at launch, which can
+  /// finish before the history loads.
   void setAll(List<Msg> messages) {
-    state = List.unmodifiable(
-      _deleted.isEmpty && _deletedForMe.isEmpty
-          ? messages
-          : messages.where(
-              (m) =>
-                  !_validlyTombstoned(m.id, m.from) &&
-                  !_deletedForMe.contains(m.id),
-            ),
-    );
+    final given = {for (final m in messages) m.id};
+    final pending = [
+      for (final m in state)
+        if (m.clientMsgId == m.id && !given.contains(m.id)) m,
+    ];
+    state = List.unmodifiable([
+      ...messages.where(
+        (m) =>
+            !_validlyTombstoned(m.id, m.from) && !_deletedForMe.contains(m.id),
+      ),
+      ...pending,
+    ]);
   }
 
   /// Delete [id] from this device only: drop it from the buffer and remember it
@@ -256,23 +263,43 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
     state = next;
   }
 
+  /// Point the row [id] at [items], as its photos finish uploading. No-op if
+  /// not found.
+  void updateMedia(String id, List<AttachmentDescriptor> items) {
+    final idx = state.indexWhere((m) => m.id == id);
+    if (idx < 0) return;
+    state = [...state]
+      ..[idx] = state[idx].copyWith(
+        attachment: items.first,
+        album: items.length > 1 ? items : const [],
+      );
+  }
+
   /// Apply a reaction onto the target message: set [username] → [emoji], or
   /// remove that user's reaction when [emoji] is empty (toggle off). No-op if
   /// the target isn't in the buffer (e.g. a reaction whose target hasn't
   /// replayed yet — targets always precede their reactions, so this is rare).
   /// Idempotent: re-applying the same value is a cheap rewrite, so the optimi-
   /// stic local apply and the server echo converge.
-  void applyReaction(String targetId, String username, String emoji) {
+  ///
+  /// [photo] is the photo of a group it is on ([Msg.reactionKey]).
+  void applyReaction(
+    String targetId,
+    String username,
+    String emoji, {
+    int photo = 0,
+  }) {
+    final key = Msg.reactionKey(username, photo);
     final idx = state.indexWhere((m) => m.id == targetId);
     if (idx < 0) return;
     final current = state[idx].reactions;
-    if (emoji.isEmpty && !current.containsKey(username)) return;
-    if (current[username] == emoji && emoji.isNotEmpty) return;
+    if (emoji.isEmpty && !current.containsKey(key)) return;
+    if (current[key] == emoji && emoji.isNotEmpty) return;
     final next = Map<String, String>.from(current);
     if (emoji.isEmpty) {
-      next.remove(username);
+      next.remove(key);
     } else {
-      next[username] = emoji;
+      next[key] = emoji;
     }
     final list = [...state];
     list[idx] = state[idx].copyWith(reactions: next);

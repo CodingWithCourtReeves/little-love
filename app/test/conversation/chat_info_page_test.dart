@@ -22,6 +22,7 @@ import 'package:littlelove/wire/frames.dart';
 import 'package:littlelove/wire/message.dart';
 import '../support/widget_waits.dart';
 import 'package:littlelove/attachment/attachment_descriptor.dart';
+import 'package:littlelove/attachment/media_file.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 Room _room() => Room(
@@ -518,7 +519,7 @@ void main() {
 
     Widget app(
       ProviderContainer c, {
-      void Function(AttachmentDescriptor d)? onOpen,
+      void Function(Msg m, int photo)? onOpen,
     }) => UncontrolledProviderScope(
       container: c,
       child: MaterialApp(
@@ -526,7 +527,7 @@ void main() {
         home: ChatInfoPage(
           room: _room(),
           selfUsername: 'court',
-          onOpenAttachment: onOpen,
+          onOpenMedia: onOpen,
         ),
       ),
     );
@@ -591,13 +592,11 @@ void main() {
 
     /// The tile [State] in slot [key] (positional), for tracking it across a
     /// change to the list.
-    State<SharedMediaTile> tileState(WidgetTester tester, String key) =>
-        tester.state<State<SharedMediaTile>>(
+    State<MediaFile> tileState(WidgetTester tester, String key) =>
+        tester.state<State<MediaFile>>(
           find.descendant(
             of: find.byKey(Key(key)),
-            matching: find.byType(SharedMediaTile),
-            // The tile itself, or the tile inside the keyed slot.
-            matchRoot: true,
+            matching: find.byType(MediaFile),
           ),
         );
 
@@ -622,29 +621,26 @@ void main() {
 
       // The strip: p5 leads. A newer photo lands and every slot shifts.
       final stripTile = tileState(tester, 'chat-info-strip-0');
-      expect(stripTile.widget.descriptor.blobKey, 'p5');
+      expect(stripTile.widget.item!.blobKey, 'p5');
       store.add(newPhoto('p6'));
       await tester.pump();
       // A tile only ever shows the photo it decoded: it either still holds
       // p5 or was replaced, never re-pointed at p6 with p5's thumbnail.
       expect(
-        !stripTile.mounted || stripTile.widget.descriptor.blobKey == 'p5',
+        !stripTile.mounted || stripTile.widget.item!.blobKey == 'p5',
         isTrue,
       );
-      expect(
-        tileState(tester, 'chat-info-strip-0').widget.descriptor.blobKey,
-        'p6',
-      );
+      expect(tileState(tester, 'chat-info-strip-0').widget.item!.blobKey, 'p6');
 
       // The gallery, the same way.
       await tester.tap(find.byKey(const Key('chat-info-shared-media')));
       await tester.pumpAndSettle();
       final gridTile = tileState(tester, 'chat-info-media-0');
-      expect(gridTile.widget.descriptor.blobKey, 'p6');
+      expect(gridTile.widget.item!.blobKey, 'p6');
       store.add(newPhoto('p7'));
       await tester.pump();
       expect(
-        !gridTile.mounted || gridTile.widget.descriptor.blobKey == 'p6',
+        !gridTile.mounted || gridTile.widget.item!.blobKey == 'p6',
         isTrue,
       );
     });
@@ -661,10 +657,7 @@ void main() {
       await tester.pumpWidget(app(c));
       await tester.pump();
       expect(valueOf('chat-info-shared-media', '6'), findsOneWidget);
-      expect(
-        tileState(tester, 'chat-info-strip-0').widget.descriptor.blobKey,
-        'p5',
-      );
+      expect(tileState(tester, 'chat-info-strip-0').widget.item!.blobKey, 'p5');
     });
 
     testWidgets('a shared photo opens in the viewer, from the strip and from '
@@ -673,7 +666,9 @@ void main() {
       addTearDown(c.dispose);
       c.read(messageStoreProvider('roomA').notifier).setAll(history());
       final opened = <String>[];
-      await tester.pumpWidget(app(c, onOpen: (d) => opened.add(d.blobKey)));
+      await tester.pumpWidget(
+        app(c, onOpen: (m, i) => opened.add(m.media[i].blobKey)),
+      );
       await tester.pump();
 
       await tester.tap(find.byKey(const Key('chat-info-strip-0')));

@@ -20,6 +20,7 @@ import '../inbox/select_room.dart';
 import '../inbox/room.dart';
 import '../inbox/room_deletion_events.dart';
 import '../inbox/room_removal.dart';
+import '../outbox/outbox_refusal.dart';
 import '../outbox/outbox_store.dart';
 import '../pairing/encryption.dart';
 import '../profile/profile_publish_cache.dart';
@@ -217,6 +218,19 @@ class RoomMessageRouter {
 
       case ProfileFrame():
         await _ingestProfile(f);
+
+      case RoomErrorFrame(:final code, :final clientMsgId?):
+        reportFault(
+          StateError('server refused a send: $code'),
+          StackTrace.current,
+          context: 'send_refused',
+        );
+        await refuseOutboxSend(
+          store: await ref.read(outboxStoreProvider.future),
+          messages: (roomId) => ref.read(messageStoreProvider(roomId).notifier),
+          clientMsgId: clientMsgId,
+          code: code,
+        );
 
       case InviteCreatedFrame():
       case RoomErrorFrame():
@@ -614,7 +628,12 @@ class RoomMessageRouter {
     // The sender's own self-copy still rides the outbox, so drop that row on
     // echo just like a normal send (otherwise the drain resends it).
     if (content is ReactionContent) {
-      store.applyReaction(content.targetId, f.from, content.emoji);
+      store.applyReaction(
+        content.targetId,
+        f.from,
+        content.emoji,
+        photo: content.photo,
+      );
       // The partner's reaction landing live in the open room gets a light tap
       // timed to its pop-in (#77). Same live-partner test as the chime
       // below (`clientMsgId == null && !replayed`); taking a reaction away is
@@ -625,7 +644,12 @@ class RoomMessageRouter {
           ref.read(activeRoomProvider) == f.roomId) {
         ref.read(messageFeedbackProvider).reactionReceived();
       }
-      await db.applyReaction(content.targetId, f.from, content.emoji);
+      await db.applyReaction(
+        content.targetId,
+        f.from,
+        content.emoji,
+        photo: content.photo,
+      );
       if (f.clientMsgId != null) {
         final outbox = await ref.read(outboxStoreProvider.future);
         await outbox.remove(f.clientMsgId!);
@@ -731,6 +755,18 @@ class RoomMessageRouter {
         ts: f.ts,
         replayed: f.replayed,
         attachment: descriptor,
+        sendStatus: sendStatus,
+        replyTo: replyTo,
+      ),
+      PhotosContent(:final items, :final caption, :final replyTo) => Msg(
+        id: f.id,
+        from: f.from,
+        to: f.roomId,
+        body: caption ?? '',
+        ts: f.ts,
+        replayed: f.replayed,
+        attachment: items.first,
+        album: items,
         sendStatus: sendStatus,
         replyTo: replyTo,
       ),
@@ -863,6 +899,8 @@ class RoomMessageRouter {
       TextContent(:final text) => text,
       FileContent(:final caption) =>
         (caption != null && caption.isNotEmpty) ? caption : '📷 Photo',
+      PhotosContent(:final caption, :final items) =>
+        caption ?? '📷 ${mediaCountLabel(items)}',
       AudioContent(:final caption) =>
         (caption != null && caption.isNotEmpty) ? caption : '🎤 Voice message',
       _ => '',

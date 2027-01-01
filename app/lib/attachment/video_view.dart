@@ -1,127 +1,78 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 
-import '../theme/love_toast.dart';
-import 'attachment_descriptor.dart';
-import 'media_actions.dart';
-
-/// Full-screen viewer for a decrypted attachment file. Image → InteractiveViewer;
-/// video → video_player. [file] is the decrypted plaintext on local disk.
-class AttachmentViewer extends StatefulWidget {
-  const AttachmentViewer({
-    super.key,
-    required this.file,
-    required this.descriptor,
-  });
+/// Plays a decrypted video [file] with its controls. Starts by itself when it
+/// comes on screen, and pauses when it leaves ([playing]).
+class VideoView extends StatefulWidget {
+  const VideoView({super.key, required this.file, required this.playing});
   final File file;
-  final AttachmentDescriptor descriptor;
+  final bool playing;
+
   @override
-  State<AttachmentViewer> createState() => _AttachmentViewerState();
+  State<VideoView> createState() => _VideoViewState();
 }
 
-class _AttachmentViewerState extends State<AttachmentViewer> {
-  VideoPlayerController? _video;
-  String? _error;
-  bool _saving = false;
-
-  Future<void> _saveToGallery() async {
-    setState(() => _saving = true);
-    try {
-      await saveToGallery(widget.file, widget.descriptor);
-      if (mounted) {
-        showLoveToast(context, 'Saved to Photos', icon: Icons.check);
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text("Couldn't save: $e")));
-      }
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
+class _VideoViewState extends State<VideoView> {
+  late final _video = VideoPlayerController.file(widget.file);
+  var _failed = false;
 
   @override
   void initState() {
     super.initState();
-    if (widget.descriptor.isVideo) {
-      _video = VideoPlayerController.file(widget.file)
-        ..initialize()
-            .then((_) {
-              if (mounted) setState(() => _video!..play());
-            })
-            .catchError((Object e) {
-              // Don't spin forever if AVFoundation can't open the file.
-              if (mounted) setState(() => _error = '$e');
-            });
+    unawaited(_open());
+  }
+
+  Future<void> _open() async {
+    try {
+      await _video.initialize();
+      if (!mounted) return;
+      setState(() {});
+      if (widget.playing) await _video.play();
+    } catch (_) {
+      // Don't spin forever if AVFoundation can't open the file.
+      if (mounted) setState(() => _failed = true);
     }
   }
 
   @override
+  void didUpdateWidget(VideoView old) {
+    super.didUpdateWidget(old);
+    if (old.playing == widget.playing || !_video.value.isInitialized) return;
+    widget.playing ? _resumeOrRestart(_video) : _video.pause();
+  }
+
+  @override
   void dispose() {
-    _video?.dispose();
+    _video.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final v = _video;
-    return Scaffold(
-      backgroundColor: const Color(0xFF140C12),
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        foregroundColor: Colors.white,
-        title: Text(
-          widget.descriptor.filename,
-          style: const TextStyle(fontSize: 13),
+    if (_failed) {
+      return const Center(
+        child: Text(
+          "Can't play this video.",
+          style: TextStyle(color: Colors.white70, fontSize: 14),
         ),
-        actions: [
-          IconButton(
-            tooltip: 'Save to Photos',
-            icon: _saving
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
-                    ),
-                  )
-                : const Icon(Icons.download_rounded),
-            onPressed: _saving ? null : _saveToGallery,
-          ),
-        ],
-      ),
-      body: Center(
-        child: widget.descriptor.isVideo
-            ? (_error != null
-                  ? Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Text(
-                        "Can't play this video.\n$_error",
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 13,
-                        ),
-                      ),
-                    )
-                  : (v != null && v.value.isInitialized
-                        ? _videoView(v)
-                        : const CircularProgressIndicator()))
-            : InteractiveViewer(child: Image.file(widget.file)),
-      ),
-    );
+      );
+    }
+    if (!_video.value.isInitialized) {
+      return const Center(
+        child: CircularProgressIndicator(color: Colors.white),
+      );
+    }
+    return _controls(_video);
   }
 
   /// Video surface plus controls: tap to play/pause, a centered play badge when
   /// paused, and a bottom bar with a play/pause button, a scrubbable progress
   /// slider, and elapsed/total time. `video_player`'s `VideoPlayer` is only the
   /// raw surface, so the controls are built here.
-  Widget _videoView(VideoPlayerController v) {
+  Widget _controls(VideoPlayerController v) {
     return Stack(
       alignment: Alignment.center,
       children: [
@@ -163,7 +114,12 @@ class _AttachmentViewerState extends State<AttachmentViewer> {
           right: 0,
           bottom: 0,
           child: Container(
-            padding: const EdgeInsets.fromLTRB(8, 8, 12, 16),
+            padding: EdgeInsets.fromLTRB(
+              8,
+              8,
+              12,
+              16 + MediaQuery.paddingOf(context).bottom,
+            ),
             decoration: const BoxDecoration(
               gradient: LinearGradient(
                 begin: Alignment.topCenter,

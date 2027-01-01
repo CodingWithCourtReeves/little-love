@@ -18,6 +18,7 @@ class Msg {
     this.clientMsgId,
     this.sendStatus = SendStatus.sent,
     this.attachment,
+    this.album = const [],
     this.linkPreview,
     this.reactions = const {},
     this.callOutcome,
@@ -47,6 +48,16 @@ class Msg {
   /// (or alongside) text. Holds the per-file key + metadata + inline thumb.
   final AttachmentDescriptor? attachment;
 
+  /// Every photo and video of a group sent together (`kind:"photos"`), in
+  /// order; [attachment] is then the first of them. Empty for anything else.
+  final List<AttachmentDescriptor> album;
+
+  /// The photos and videos this message shows: the [album], or the one
+  /// [attachment]. Empty for text and voice memos.
+  List<AttachmentDescriptor> get media => album.isNotEmpty
+      ? album
+      : [if (attachment case final a? when !a.isAudio) a];
+
   /// Present when a text message carried a link preview (see [LinkPreview]).
   /// Rides inside the encrypted body, like [attachment].
   final LinkPreview? linkPreview;
@@ -55,7 +66,46 @@ class Msg {
   /// inbound `kind:"reaction"` messages (see [MessageStore.applyReaction]); not
   /// part of the wire/persisted form of this message — reactions replay as
   /// their own messages.
+  ///
+  /// A reaction on a later photo of an [album] has its own key
+  /// ([reactionKey]); read them with [reactionsOn].
   final Map<String, String> reactions;
+
+  /// Whether the server has it, so both phones know it by [id]. Until then
+  /// nothing can point at it: a reaction or a quote would name an id the
+  /// partner has never seen.
+  bool get isConfirmed =>
+      sendStatus == SendStatus.sent || sendStatus == SendStatus.read;
+
+  /// This message as it is in [messages] now, across the swap of its local id
+  /// for the server's. Null once it is gone.
+  Msg? liveIn(List<Msg> messages) {
+    for (final m in messages) {
+      if (m.id == id) return m;
+      if (clientMsgId != null && m.clientMsgId == clientMsgId) return m;
+    }
+    return null;
+  }
+
+  /// The [reactions] key for [username]'s reaction on photo [photo]. The first
+  /// photo keeps the plain username, as every stored reaction already has. `#`
+  /// can't occur in a username (server/src/accounts.rs `username_ok`).
+  static String reactionKey(String username, int photo) =>
+      photo == 0 ? username : '$username#$photo';
+
+  /// The username and photo in a [reactionKey].
+  static (String, int) parseReactionKey(String key) => switch (key.split('#')) {
+    [final who, final photo, ...] => (who, int.tryParse(photo) ?? -1),
+    _ => (key, 0),
+  };
+
+  /// Username to emoji for the reactions on photo [photo] (0 for any message
+  /// that isn't a group).
+  Map<String, String> reactionsOn(int photo) => {
+    for (final MapEntry(:key, :value) in reactions.entries)
+      if (parseReactionKey(key) case (final who, final on) when on == photo)
+        who: value,
+  };
 
   /// Set when this message is a call-log entry (`kind:"call"`): the call outcome
   /// — completed | missed | declined | cancelled | busy | failed. Drives a
@@ -118,6 +168,7 @@ class Msg {
     String? clientMsgId,
     SendStatus? sendStatus,
     AttachmentDescriptor? attachment,
+    List<AttachmentDescriptor>? album,
     LinkPreview? linkPreview,
     Map<String, String>? reactions,
     String? callOutcome,
@@ -136,6 +187,7 @@ class Msg {
       clientMsgId: clientMsgId ?? this.clientMsgId,
       sendStatus: sendStatus ?? this.sendStatus,
       attachment: attachment ?? this.attachment,
+      album: album ?? this.album,
       linkPreview: linkPreview ?? this.linkPreview,
       reactions: reactions ?? this.reactions,
       callOutcome: callOutcome ?? this.callOutcome,

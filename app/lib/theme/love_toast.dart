@@ -83,7 +83,12 @@ class _LoveToastState extends State<_LoveToast>
         child: Center(
           child: FadeTransition(
             opacity: _fade,
-            child: SlideTransition(position: _slide, child: _pill()),
+            child: SlideTransition(
+              position: _slide,
+              // The overlay has no Material of its own, and text without one is
+              // drawn with a yellow debug underline.
+              child: Material(type: MaterialType.transparency, child: _pill()),
+            ),
           ),
         ),
       ),

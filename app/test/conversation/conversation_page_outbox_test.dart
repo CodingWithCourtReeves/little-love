@@ -305,6 +305,33 @@ void main() {
     expect(retried, ['cli-1']);
   });
 
+  testWidgets('tapping the "tap to retry" caption itself retries', (
+    tester,
+  ) async {
+    final retried = <String>[];
+    final container = _container();
+    addTearDown(container.dispose);
+    await container.read(accountProvider.future);
+
+    container
+        .read(messageStoreProvider('r1').notifier)
+        .add(
+          Msg(
+            id: 'cli-1',
+            from: 'me',
+            to: 'r1',
+            body: 'eh',
+            ts: DateTime.utc(2026, 6, 13, 10, 0, 0),
+            clientMsgId: 'cli-1',
+            sendStatus: SendStatus.failed,
+          ),
+        );
+
+    await _pump(tester, container, onRetry: retried.add);
+    await tester.tap(find.text("Couldn't send · tap to retry"));
+    expect(retried, ['cli-1']);
+  });
+
   testWidgets(
     'a failed run shows one caption below and tap retries the stack',
     (tester) async {

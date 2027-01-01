@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../attachment/attachment_descriptor.dart';
 import '../inbox/room.dart';
 import '../profile/profile_store.dart';
 import 'chat_info_chrome.dart';
@@ -29,7 +28,7 @@ class MessageSearchPage extends ConsumerStatefulWidget {
     required this.room,
     required this.selfUsername,
     this.initialQuery = '',
-    this.onOpenAttachment,
+    this.onOpenMedia,
   });
 
   final Room room;
@@ -40,19 +39,19 @@ class MessageSearchPage extends ConsumerStatefulWidget {
 
   /// Opens a photo or video from the Photos gallery in the chat's viewer.
   /// Null leaves the gallery's tiles display-only.
-  final void Function(AttachmentDescriptor descriptor)? onOpenAttachment;
+  final OpenMediaCallback? onOpenMedia;
 
   static Route<SearchPick> route({
     required Room room,
     required String selfUsername,
     String initialQuery = '',
-    void Function(AttachmentDescriptor descriptor)? onOpenAttachment,
+    OpenMediaCallback? onOpenMedia,
   }) => MaterialPageRoute<SearchPick>(
     builder: (_) => MessageSearchPage(
       room: room,
       selfUsername: selfUsername,
       initialQuery: initialQuery,
-      onOpenAttachment: onOpenAttachment,
+      onOpenMedia: onOpenMedia,
     ),
   );
 
@@ -93,7 +92,7 @@ class _MessageSearchPageState extends ConsumerState<MessageSearchPage> {
     SharedMediaPage.route(
       room: widget.room,
       initialTab: tab,
-      onOpenAttachment: widget.onOpenAttachment,
+      onOpenMedia: widget.onOpenMedia,
     ),
   );
 

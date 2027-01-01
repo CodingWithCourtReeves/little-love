@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:littlelove/app_lock/app_lock_settings.dart';
 import 'package:littlelove/attachment/attachment_descriptor.dart';
+import 'package:littlelove/attachment/media_upload.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:littlelove/attachment/staged_attachment.dart';
 import 'package:littlelove/conversation/link_preview.dart';
@@ -87,6 +88,15 @@ class _GatedOutbox implements OutboxStore {
 /// or a new account on this device could read the previous user's decrypted
 /// messages.
 class _FakeMessageDb implements MessageDb {
+  @override
+  Future<List<MediaUpload>> uploads() async => const [];
+  @override
+  Future<void> addUpload(MediaUpload upload) async {}
+  @override
+  Future<bool> updateUpload(MediaUpload upload) async => false;
+  @override
+  Future<bool> removeUpload(String clientMsgId) async => false;
+
   bool cleared = false;
 
   @override
@@ -112,7 +122,12 @@ class _FakeMessageDb implements MessageDb {
   @override
   Future<List<AttachmentDescriptor>> purgeRoom(String roomId) async => const [];
   @override
-  Future<void> applyReaction(String t, String u, String e) async {}
+  Future<void> applyReaction(
+    String t,
+    String u,
+    String e, {
+    int photo = 0,
+  }) async {}
   @override
   Future<void> applyEdit(
     String targetId, {

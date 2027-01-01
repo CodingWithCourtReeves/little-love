@@ -13,11 +13,23 @@ import '../wire/live_connection.dart';
 import '../wire/message.dart';
 import 'audio_bubble.dart';
 import 'chat_info_chrome.dart';
+import 'chat_photo.dart';
 import 'message_store.dart';
+
+/// Opens photo [photo] of [msg] in the viewer, with the rest of its group a
+/// swipe away.
+typedef OpenMediaCallback = void Function(Msg msg, int photo);
 
 /// A room's shared content, newest first: photos and videos ([media]), voice
 /// memos ([voice]) and messages carrying a link ([links]).
-typedef SharedContent = ({List<Msg> media, List<Msg> voice, List<Msg> links});
+typedef SharedContent = ({
+  List<SharedMedia> media,
+  List<Msg> voice,
+  List<Msg> links,
+});
+
+/// One photo or video, and where it is: photo [index] of [msg].
+typedef SharedMedia = ({Msg msg, int index, AttachmentDescriptor item});
 
 /// Sorts [messages] (oldest first, as the store keeps them) into
 /// [SharedContent]. The store holds the room's whole history once the router
@@ -35,7 +47,7 @@ SharedContent sharedContent(List<Msg> messages) {
   return (
     media: [
       for (final m in shared)
-        if (m.attachment != null && !m.attachment!.isAudio) m,
+        for (final (i, item) in m.media.indexed) (msg: m, index: i, item: item),
     ],
     voice: [
       for (final m in shared)
@@ -53,7 +65,8 @@ SharedContent sharedContent(List<Msg> messages) {
 /// thumbnail for its whole life, so it MUST be keyed by message, never by
 /// position: the lists are newest first and live, and a positional tile would
 /// keep showing the old photo while opening the one now in its slot.
-Key sharedTileKey(Msg m) => ValueKey('shared-media-${m.clientMsgId ?? m.id}');
+Key sharedTileKey(SharedMedia s) =>
+    ValueKey('shared-media-${s.msg.clientMsgId ?? s.msg.id}-${s.index}');
 
 /// Full-screen gallery of a room's shared content (#92), opened from the
 /// chat-info page's Shared card: Photos / Voice / Links as a segmented
@@ -63,14 +76,14 @@ class SharedMediaPage extends ConsumerWidget {
     super.key,
     required this.room,
     this.initialTab = 0,
-    this.onOpenAttachment,
+    this.onOpenMedia,
     this.imagesOnly = false,
   });
 
   final Room room;
 
   /// Pick mode: only the Photos tab, with videos left out. Tapping a photo
-  /// calls [onOpenAttachment].
+  /// calls [onOpenMedia].
   final bool imagesOnly;
 
   /// 0 Photos, 1 Voice, 2 Links.
@@ -78,17 +91,17 @@ class SharedMediaPage extends ConsumerWidget {
 
   /// Opens a photo or video in the chat's viewer. Null leaves tiles
   /// display-only.
-  final void Function(AttachmentDescriptor descriptor)? onOpenAttachment;
+  final OpenMediaCallback? onOpenMedia;
 
   static Route<void> route({
     required Room room,
     int initialTab = 0,
-    void Function(AttachmentDescriptor descriptor)? onOpenAttachment,
+    OpenMediaCallback? onOpenMedia,
   }) => MaterialPageRoute<void>(
     builder: (_) => SharedMediaPage(
       room: room,
       initialTab: initialTab,
-      onOpenAttachment: onOpenAttachment,
+      onOpenMedia: onOpenMedia,
     ),
   );
 
@@ -98,7 +111,7 @@ class SharedMediaPage extends ConsumerWidget {
         builder: (context) => SharedMediaPage(
           room: room,
           imagesOnly: true,
-          onOpenAttachment: (d) => Navigator.of(context).pop(d),
+          onOpenMedia: (m, i) => Navigator.of(context).pop(m.media[i]),
         ),
       );
 
@@ -110,8 +123,8 @@ class SharedMediaPage extends ConsumerWidget {
       return InfoScaffold(
         title: 'Choose a photo',
         body: _mediaTab(context, [
-          for (final m in shared.media)
-            if (!m.attachment!.isVideo) m,
+          for (final s in shared.media)
+            if (!s.item.isVideo) s,
         ], empty: 'No photos yet'),
       );
     }
@@ -172,7 +185,7 @@ class SharedMediaPage extends ConsumerWidget {
 
   Widget _mediaTab(
     BuildContext context,
-    List<Msg> media, {
+    List<SharedMedia> media, {
     String empty = 'No photos or videos yet',
   }) {
     if (media.isEmpty) return _emptyTab(context, empty);
@@ -186,7 +199,7 @@ class SharedMediaPage extends ConsumerWidget {
       ),
       itemCount: media.length,
       itemBuilder: (_, i) {
-        final d = media[i].attachment!;
+        final d = media[i].item;
         // The positional key is only for finding a slot in tests; the tile
         // inside is keyed by its message (see [sharedTileKey]).
         return KeyedSubtree(
@@ -194,7 +207,9 @@ class SharedMediaPage extends ConsumerWidget {
           child: SharedMediaTile(
             key: sharedTileKey(media[i]),
             descriptor: d,
-            onTap: onOpenAttachment == null ? null : () => onOpenAttachment!(d),
+            onTap: onOpenMedia == null
+                ? null
+                : () => onOpenMedia!(media[i].msg, media[i].index),
           ),
         );
       },
@@ -313,58 +328,35 @@ final RegExp _urlPattern = RegExp(
   caseSensitive: false,
 );
 
-/// A photo or video tile: the inline encrypted thumbnail decoded to bytes,
-/// with a play badge over videos. Tapping calls [onTap] (opens it in the
+/// A photo or video tile ([ChatPhoto]), with a play badge over videos. Tapping calls [onTap] (opens it in the
 /// chat's viewer); null leaves it display-only.
-class SharedMediaTile extends StatefulWidget {
+class SharedMediaTile extends StatelessWidget {
   const SharedMediaTile({super.key, required this.descriptor, this.onTap});
 
   final AttachmentDescriptor descriptor;
   final VoidCallback? onTap;
 
   @override
-  State<SharedMediaTile> createState() => _SharedMediaTileState();
-}
-
-class _SharedMediaTileState extends State<SharedMediaTile> {
-  late final Future<Uint8List> _bytes = decodeThumb(widget.descriptor.thumbB64);
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.palette;
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: widget.onTap,
-      child: DecoratedBox(
-        decoration: BoxDecoration(color: p.bgSurfaceAlt),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            FutureBuilder<Uint8List>(
-              future: _bytes,
-              builder: (_, snap) {
-                if (snap.hasData) {
-                  return Image.memory(
-                    snap.data!,
-                    fit: BoxFit.cover,
-                    gaplessPlayback: true,
-                    filterQuality: FilterQuality.medium,
-                  );
-                }
-                return const SizedBox.shrink();
-              },
-            ),
-            if (widget.descriptor.isVideo)
-              const Center(
-                child: Icon(
-                  Icons.play_circle_fill,
-                  color: Colors.white,
-                  size: 32,
-                ),
+  Widget build(BuildContext context) => GestureDetector(
+    behavior: HitTestBehavior.opaque,
+    onTap: onTap,
+    child: Semantics(
+      image: true,
+      label: mediaLabel([descriptor], 0),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ChatPhoto(descriptor),
+          if (descriptor.isVideo)
+            const Center(
+              child: Icon(
+                Icons.play_circle_fill,
+                color: Colors.white,
+                size: 32,
               ),
-          ],
-        ),
+            ),
+        ],
       ),
-    );
-  }
+    ),
+  );
 }

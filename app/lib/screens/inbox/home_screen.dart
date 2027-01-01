@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -8,13 +7,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../attachment/attachment_descriptor.dart';
-import '../../attachment/attachment_download.dart';
 import '../../attachment/attachment_upload.dart';
-import '../../attachment/attachment_viewer.dart';
+import '../../attachment/media_uploader.dart';
 import '../../audio/message_feedback.dart';
 import '../../attachment/file_crypto.dart';
 import '../../attachment/staged_attachment.dart';
-import '../../attachment/thumbnail.dart';
 import '../../audio/recorder_controller.dart';
 import '../../conversation/conversation_page.dart';
 import '../../conversation/link_preview.dart';
@@ -22,6 +19,7 @@ import '../../conversation/message_content.dart';
 import '../../conversation/message_db.dart';
 import '../../conversation/reply_ref.dart';
 import '../../conversation/message_store.dart';
+import '../../conversation/photo_viewer.dart';
 import '../../channel/channel_picture.dart';
 import '../../channel/channel_tile.dart';
 import '../../channel/channel_update_sender.dart';
@@ -114,6 +112,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ref.watch(roomMessageRouterProvider);
       ref.watch(outboxDrainProvider);
     });
+    // Outside the above: a photo sent before the first connection still has to
+    // go out when there is one.
+    ref.watch(mediaUploaderProvider);
 
     final inbox = ref.watch(inboxStateProvider);
     if (inbox.rooms.isNotEmpty) {
@@ -355,14 +356,21 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         onPickMedia: () => _pickMedia(context),
         onSendMedia: (items, caption, replyTo) =>
             _sendStaged(ref, room, context, items, caption, replyTo),
-        onReact: (targetId, emoji) => _sendReaction(ref, room, targetId, emoji),
+        onReact: (targetId, emoji, photo) =>
+            _sendReaction(ref, room, targetId, emoji, photo),
         onDelete: (targetId) => _sendDelete(ref, room, targetId),
         onEdit: (targetId, newText) => _sendEdit(ref, room, targetId, newText),
         onCancelSend: (clientMsgId) => _cancelSend(ref, room, clientMsgId),
         onDeleteForMe: (targetId) => _deleteForMe(ref, room, targetId),
         onTyping: (typing) => _sendTyping(ref, room, typing),
-        onOpenAttachment: (descriptor) =>
-            _openAttachment(ref, room, context, descriptor),
+        onOpenMedia: (msg, photo) => Navigator.of(context).push(
+          PhotoViewer.route(
+            roomId: room.roomId,
+            msg: msg,
+            photo: photo,
+            selfUsername: _me,
+          ),
+        ),
         onSendVoice: (rec, replyTo) =>
             _sendVoice(ref, room, context, rec, replyTo),
         // The partner DM is unnamed by definition; renaming it would give it a
@@ -572,108 +580,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
   }
 
-  /// Encrypt + upload an attachment, then send it as a `kind:"file"` message
-  /// through the same outbox path as text. The optimistic bubble carries the
-  /// locally built descriptor (incl. inline thumb) so the preview shows
-  /// immediately; the authoritative row replaces it on the server echo.
-  Future<void> _sendAttachment(
-    WidgetRef ref,
-    Room room,
-    BuildContext context, {
-    required Uint8List bytes,
-    required String filename,
-    required String mime,
-    String? videoPath,
-    String? caption,
-    ReplyRef? replyTo,
-  }) async {
-    final clientMsgId = ref.read(outboxIdGenProvider)();
-    final conn = ref.read(liveConnectionProvider).asData?.value;
-    if (conn == null) return;
-    if (bytes.length > 256 * 1024 * 1024) {
-      // Mirrors the server's MAX_ATTACHMENT_BYTES (spec §4); 256 MiB keeps the
-      // ~2× in-memory decrypt peak clear of iOS jetsam.
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('That file is too large (max 256 MB).')),
-      );
-      return;
-    }
-    try {
-      final thumb = mime.startsWith('video/') && videoPath != null
-          ? await buildVideoThumbnail(videoPath)
-          : await buildImageThumbnail(bytes);
-      final enc = await encryptFileBytes(bytes);
-      final blobKey = await uploadCiphertext(
-        conn: conn,
-        roomId: room.roomId,
-        ciphertext: enc.ciphertext,
-      );
-
-      final descriptor = AttachmentDescriptor(
-        blobKey: blobKey,
-        contentKeyB64: base64.encode(enc.key),
-        nonceB64: base64.encode(enc.nonce),
-        mime: mime,
-        filename: filename,
-        size: bytes.length,
-        width: thumb.width,
-        height: thumb.height,
-        durationMs: null, // populated for video in a follow-up if needed
-        thumbB64: await encodeThumb(thumb.jpeg),
-      );
-
-      final me = await ref.read(currentIdentityProvider.future);
-      final frame = await buildSendFrame(
-        room: room,
-        me: me,
-        selfUsername: _me,
-        plaintext: FileContent(
-          descriptor,
-          caption: caption,
-          replyTo: replyTo,
-        ).encode(),
-        cache: ref.read(roomKeyCacheProvider),
-        clientMsgId: clientMsgId,
-      );
-      final store = await ref.read(outboxStoreProvider.future);
-      await store.enqueue(
-        clientMsgId: clientMsgId,
-        roomId: room.roomId,
-        bodies: frame.bodies,
-      );
-      ref
-          .read(messageStoreProvider(room.roomId).notifier)
-          .add(
-            Msg(
-              id: clientMsgId,
-              from: _me,
-              to: room.roomId,
-              body: caption ?? '',
-              ts: DateTime.now().toUtc(),
-              clientMsgId: clientMsgId,
-              sendStatus: SendStatus.sending,
-              attachment: descriptor,
-              replyTo: replyTo,
-            ),
-          );
-      // Outgoing blip once durably enqueued + the bubble is on screen (one per
-      // attachment, matching the staggered bubbles in a multi-pick send).
-      ref.read(messageFeedbackProvider).sent();
-      await ref.read(outboxDrainProvider).kick();
-    } catch (e, st) {
-      reportFault(e, st, context: 'attachment_send');
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Couldn't send attachment.")),
-      );
-    }
-  }
-
   /// Encrypt + upload a recorded voice memo, then fan it out as a
   /// `kind:"audio"` message through the same outbox path as files. Voice memos
   /// skip the staging tray — they send the moment the user releases the mic.
-  /// Mirrors [_sendAttachment] but with no thumbnail and the waveform/duration
-  /// populated from the recording.
+  /// Unlike photos they have no thumbnail; the waveform and duration come from
+  /// the recording.
   Future<void> _sendVoice(
     WidgetRef ref,
     Room room,
@@ -821,10 +732,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     return out;
   }
 
-  /// Flush the composer's staged media. Items send in tray order; the caption
-  /// (composer text) rides on the last item so a multi-pick reads as one
-  /// captioned run, mirroring iMessage/Telegram.
-  Future<void> _sendStaged(
+  /// Send the composer's staged media as one message (see [MediaUploader]).
+  Future<bool> _sendStaged(
     WidgetRef ref,
     Room room,
     BuildContext context,
@@ -832,24 +741,35 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     String caption, [
     ReplyRef? replyTo,
   ]) async {
-    for (var i = 0; i < items.length; i++) {
-      final item = items[i];
-      final isLast = i == items.length - 1;
-      if (!context.mounted) return;
-      await _sendAttachment(
-        ref,
-        room,
-        context,
-        bytes: item.bytes,
-        filename: item.filename,
-        mime: item.mime,
-        videoPath: item.videoPath,
-        caption: isLast && caption.isNotEmpty ? caption : null,
-        // The reply quote attaches to the first item only, so a multi-pick run
-        // shows the quote once at the top.
-        replyTo: i == 0 ? replyTo : null,
-      );
+    String? problem;
+    var sent = false;
+    try {
+      final result = await ref
+          .read(mediaUploaderProvider)
+          .send(
+            roomId: room.roomId,
+            items: items,
+            caption: caption,
+            replyTo: replyTo,
+          );
+      sent = result.sent > 0;
+      if (result.tooLarge > 0) {
+        problem = 'That file is too large (max 256 MB).';
+      } else if (result.unreadable > 0) {
+        problem = result.unreadable == 1
+            ? "Couldn't open one of those files."
+            : "Couldn't open ${result.unreadable} of those files.";
+      }
+    } catch (e, st) {
+      reportFault(e, st, context: 'media_send');
+      problem = "Couldn't send those photos.";
     }
+    if (problem != null && context.mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(problem)));
+    }
+    return sent;
   }
 
   String _mimeFor(String name, String? hint) {
@@ -858,43 +778,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (lower.endsWith('.mp4') || lower.endsWith('.mov')) return 'video/mp4';
     if (lower.endsWith('.png')) return 'image/png';
     return 'image/jpeg';
-  }
-
-  Future<void> _openAttachment(
-    WidgetRef ref,
-    Room room,
-    BuildContext context,
-    AttachmentDescriptor descriptor,
-  ) async {
-    final conn = ref.read(liveConnectionProvider).asData?.value;
-    if (conn == null) return;
-    // A modal barrier does double duty: it blocks repeated taps (which would
-    // each re-download the blob and push another viewer — the bug seen on a
-    // slow video) and shows a spinner so the wait doesn't feel frozen. The
-    // first open downloads + decrypts; later opens are instant (on-disk cache).
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
-    );
-    try {
-      final file = await fetchAndDecrypt(conn: conn, descriptor: descriptor);
-      if (!context.mounted) return;
-      Navigator.of(context).pop(); // dismiss the loader
-      await Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => AttachmentViewer(file: file, descriptor: descriptor),
-        ),
-      );
-    } catch (e) {
-      if (context.mounted) Navigator.of(context).pop();
-      debugPrint('open attachment failed: $e');
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not open attachment: $e')),
-        );
-      }
-    }
   }
 
   /// Send (or toggle off) a reaction to [targetId]. Applies optimistically to
@@ -906,10 +789,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     Room room,
     String targetId,
     String emoji,
+    int photo,
   ) async {
     ref
         .read(messageStoreProvider(room.roomId).notifier)
-        .applyReaction(targetId, _me, emoji);
+        .applyReaction(targetId, _me, emoji, photo: photo);
     final clientMsgId = ref.read(outboxIdGenProvider)();
     try {
       final me = await ref.read(currentIdentityProvider.future);
@@ -917,7 +801,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         room: room,
         me: me,
         selfUsername: _me,
-        plaintext: ReactionContent(targetId: targetId, emoji: emoji).encode(),
+        plaintext: ReactionContent(
+          targetId: targetId,
+          emoji: emoji,
+          photo: photo,
+        ).encode(),
         cache: ref.read(roomKeyCacheProvider),
         clientMsgId: clientMsgId,
       );
@@ -1040,8 +928,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// outbox row — the server never durably stored it, so nothing replays it.
   /// (Any already-uploaded blob is left orphaned in the store; harmless.)
   Future<void> _cancelSend(WidgetRef ref, Room room, String clientMsgId) async {
+    final media = [
+      for (final m in ref.read(messageStoreProvider(room.roomId)))
+        if (m.id == clientMsgId) ...m.media,
+    ];
     ref.read(messageStoreProvider(room.roomId).notifier).remove(clientMsgId);
     try {
+      // First, so an upload finishing right now can't queue it afterwards.
+      await ref.read(mediaUploaderProvider).cancel(clientMsgId, media: media);
       final store = await ref.read(outboxStoreProvider.future);
       await store.remove(clientMsgId);
     } catch (e) {
@@ -1072,6 +966,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _retry(WidgetRef ref, String clientMsgId) async {
+    if (await ref.read(mediaUploaderProvider).retry(clientMsgId)) return;
     final store = await ref.read(outboxStoreProvider.future);
     await retryOutboxSend(
       store: store,

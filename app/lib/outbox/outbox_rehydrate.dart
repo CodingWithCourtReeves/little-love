@@ -1,6 +1,8 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../attachment/attachment_descriptor.dart';
+import '../attachment/media_uploader.dart';
 import '../calling/call_log.dart';
 import '../conversation/message_content.dart';
 import '../conversation/message_store.dart';
@@ -110,36 +112,43 @@ Future<void> rehydrateOutbox({
       );
       continue;
     }
-    final (body, attachment, preview, replyTo) = switch (content) {
+    const none = <AttachmentDescriptor>[];
+    final (body, media, preview, replyTo) = switch (content) {
       TextContent(:final text, :final preview, :final replyTo) => (
         text,
-        null,
+        none,
         preview,
         replyTo,
       ),
       FileContent(:final descriptor, :final caption, :final replyTo) => (
         caption ?? '',
-        descriptor,
+        [descriptor],
+        null,
+        replyTo,
+      ),
+      PhotosContent(:final items, :final caption, :final replyTo) => (
+        caption ?? '',
+        items,
         null,
         replyTo,
       ),
       AudioContent(:final descriptor, :final caption, :final replyTo) => (
         caption ?? '',
-        descriptor,
+        [descriptor],
         null,
         replyTo,
       ),
       CallContent(:final outcome, :final durationS, :final video) => (
         callLogSummary(outcome, durationS, video: video),
-        null,
+        none,
         null,
         null,
       ),
-      ReactionContent() => ('', null, null, null), // handled above
-      DeleteContent() => ('', null, null, null), // handled above
-      EditContent() => ('', null, null, null), // handled above
-      ChannelUpdateContent() => ('', null, null, null), // no body
-      UnsupportedContent() => ('', null, null, null), // handled above
+      ReactionContent() => ('', none, null, null), // handled above
+      DeleteContent() => ('', none, null, null), // handled above
+      EditContent() => ('', none, null, null), // handled above
+      ChannelUpdateContent() => ('', none, null, null), // no body
+      UnsupportedContent() => ('', none, null, null), // handled above
     };
     getMessageStore(row.roomId).add(
       Msg(
@@ -149,8 +158,9 @@ Future<void> rehydrateOutbox({
         body: body,
         ts: row.createdAt,
         clientMsgId: row.clientMsgId,
-        sendStatus: SendStatus.sending,
-        attachment: attachment,
+        sendStatus: row.refused ? SendStatus.failed : SendStatus.sending,
+        attachment: media.firstOrNull,
+        album: content is PhotosContent ? media : const [],
         linkPreview: preview,
         replyTo: replyTo,
         channelUpdate: content is ChannelUpdateContent ? content : null,
@@ -193,6 +203,8 @@ class _OutboxRehydrateGateState extends ConsumerState<OutboxRehydrateGate> {
             getMessageStore: (roomId) =>
                 ref.read(messageStoreProvider(roomId).notifier),
           );
+          if (!mounted) return;
+          await ref.read(mediaUploaderProvider).restore();
         });
       }
     }

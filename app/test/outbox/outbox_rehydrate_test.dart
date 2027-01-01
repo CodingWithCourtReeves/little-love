@@ -87,6 +87,47 @@ void main() {
     );
   });
 
+  test('rehydrate brings back a whole group of photos', () async {
+    final me = await deriveIdentity(seedA);
+    final peer = await deriveIdentity(seedB);
+    final store = MemoryOutboxStore();
+    await store.enqueue(
+      clientMsgId: 'cli-group',
+      roomId: 'room1',
+      bodies: {base64.encode(me.x25519PublicKey): 'ct'},
+      createdAt: DateTime.utc(2026, 6, 13, 9, 0),
+    );
+    AttachmentDescriptor photo(String key) => AttachmentDescriptor(
+      blobKey: key,
+      contentKeyB64: 'k',
+      nonceB64: 'n',
+      mime: 'image/jpeg',
+      filename: 'pic.jpg',
+      size: 1,
+      width: 4,
+      height: 3,
+      durationMs: null,
+      thumbB64: 't',
+    );
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    await rehydrateOutbox(
+      store: store,
+      me: 'court',
+      identity: me,
+      keyCache: container.read(roomKeyCacheProvider),
+      rooms: [mkRoom('room1', me, peer)],
+      getMessageStore: (rid) =>
+          container.read(messageStoreProvider(rid).notifier),
+      decrypt: (room, cipher) async =>
+          PhotosContent([photo('a'), photo('b')], caption: 'hello').encode(),
+    );
+    final msg = container.read(messageStoreProvider('room1')).single;
+    expect(msg.album.map((d) => d.blobKey), ['a', 'b']);
+    expect(msg.attachment!.blobKey, 'a');
+    expect(msg.body, 'hello');
+  });
+
   test('rehydrate decodes a file envelope into a media bubble', () async {
     final me = await deriveIdentity(seedA);
     final peer = await deriveIdentity(seedB);

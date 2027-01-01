@@ -4,10 +4,6 @@ import 'package:gal/gal.dart';
 
 import 'attachment_descriptor.dart';
 
-/// Save a decrypted attachment to the camera roll. Shared by the full-screen
-/// [AttachmentViewer] and the bubble long-press menu so both surfaces stay in
-/// lockstep.
-
 /// Save a decrypted image/video to the camera roll (add-only Photos access).
 /// Throws on permission denial or an unsupported type; callers surface the
 /// failure as a toast.
