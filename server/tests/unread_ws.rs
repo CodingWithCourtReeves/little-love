@@ -381,6 +381,26 @@ async fn a_count_is_made_only_once_it_is_its_turn_to_go_out() {
 
 #[file_serial(db)]
 #[tokio::test]
+async fn the_sender_hears_it_was_sent_while_the_count_is_slow() {
+    // The app sends again what it never heard back about, and the partner would
+    // get it twice.
+    let mut notify = None;
+    let c = Couple::with_app(|store| {
+        let state = app_state(Some(store), None, Notify::default());
+        notify = Some(state.notify.clone());
+        router(state)
+    })
+    .await;
+    let _slow_count = notify.unwrap().frame_locks.lock(c.kait_id).await;
+    let mut court = c.connect("court").await;
+    let sent = send_labelled(&mut court, &c.room_id, message());
+    tokio::time::timeout(Duration::from_secs(2), sent)
+        .await
+        .expect("the echo waited for the partner's count");
+}
+
+#[file_serial(db)]
+#[tokio::test]
 async fn an_unread_count_that_failed_is_tried_again() {
     const SOON: &[Duration] = &[Duration::from_millis(1); 50];
     let c = Couple::new().await;

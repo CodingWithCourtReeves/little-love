@@ -1552,7 +1552,11 @@ async fn handle_send(
                 username: m.username.clone(),
                 room_id: room_id.to_string(),
             };
-            send_unread(state, recipient, None).await;
+            // Not awaited: nothing is written to this socket until we return, the
+            // sender's echo included, and the app sends again what it never
+            // heard back about.
+            let state = state.clone();
+            tokio::spawn(async move { send_unread(&state, recipient, None).await });
         }
         if let Some(reason) = push.clone() {
             spawn_push(state, m.account_id, room_id, reason);
