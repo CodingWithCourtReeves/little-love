@@ -53,6 +53,12 @@ class _StuckAccountStore extends _NoopAccountStore {
   Future<void> delete() async => throw const FileSystemException('stuck');
 }
 
+class _StuckKeystore extends InMemoryKeystore {
+  @override
+  Future<void> delete(String key) async =>
+      throw const FileSystemException('stuck');
+}
+
 class _NoopReadStateStore extends ReadStateStore {
   _NoopReadStateStore() : super(homeDirectory: Directory.systemTemp);
   @override
@@ -312,7 +318,8 @@ void main() {
     ]);
   });
 
-  testWidgets('a sign-out that fails leaves notifications working', (t) async {
+  /// Sign out with one step failing, and return what iOS was asked to do.
+  Future<List<String>> failedSignOut(WidgetTester t, Override failing) async {
     final push = FakePushService();
     final ref = await _mountRef(t, [
       ...baseOverrides(
@@ -320,7 +327,7 @@ void main() {
         _FakeMessageDb(),
         realPush: true,
       ),
-      accountLocalStoreProvider.overrideWithValue(_StuckAccountStore()),
+      failing,
       accountProvider.overrideWith(
         (_) async => LocalAccount(
           username: 'court',
@@ -343,12 +350,25 @@ void main() {
 
     await expectLater(signOut(ref), throwsA(isA<FileSystemException>()));
     await t.pumpAndSettle();
-    expect(ref.read(signingOutProvider), isFalse);
-    expect(push.calls, [
-      'requestPermission',
-      'unregister',
-      'requestPermission',
-    ]);
+    return push.calls;
+  }
+
+  testWidgets('a sign-out that fails with the account intact leaves '
+      'notifications working', (t) async {
+    final calls = await failedSignOut(
+      t,
+      keystoreProvider.overrideWithValue(_StuckKeystore()),
+    );
+    expect(calls, ['requestPermission', 'unregister', 'requestPermission']);
+  });
+
+  testWidgets('a sign-out that fails once the key is gone never registers the '
+      'phone again', (t) async {
+    final calls = await failedSignOut(
+      t,
+      accountLocalStoreProvider.overrideWithValue(_StuckAccountStore()),
+    );
+    expect(calls, ['requestPermission', 'unregister']);
   });
 
   testWidgets('signOut drops the unread counts and the reads on their way', (

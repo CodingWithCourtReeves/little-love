@@ -40,18 +40,28 @@ final attachmentCacheWipeProvider = Provider<Future<void> Function()>(
 /// file, and the outbox queue, then invalidates [accountProvider] — which
 /// cascades to tear down the live socket and identity (both watch it).
 Future<void> signOut(WidgetRef ref) async {
+  var keyGone = false;
   try {
-    await _signOut(ref);
+    await _signOut(ref, onKeyGone: () => keyGone = true);
   } catch (_) {
-    // Still signed in, so this phone should go on getting notifications: start
-    // over with registering it.
-    ref.invalidate(signingOutProvider);
-    ref.invalidate(pushRegistrationProvider);
+    if (keyGone) {
+      // Too late to stay signed in. Notifications stay off, and the socket and
+      // identity, which both watch this, go down. Signing out again finishes it.
+      ref.invalidate(accountProvider);
+    } else {
+      // Still signed in, so this phone should go on getting notifications:
+      // start over with registering it.
+      ref.invalidate(signingOutProvider);
+      ref.invalidate(pushRegistrationProvider);
+    }
     rethrow;
   }
 }
 
-Future<void> _signOut(WidgetRef ref) async {
+Future<void> _signOut(
+  WidgetRef ref, {
+  required void Function() onKeyGone,
+}) async {
   final username = ref.read(accountProvider).valueOrNull?.username;
 
   // While the connection is still up.
@@ -91,8 +101,11 @@ Future<void> _signOut(WidgetRef ref) async {
   if (username != null) {
     await ref.read(keystoreProvider).delete('llove.master.$username');
   }
+  onKeyGone();
   await ref.read(accountLocalStoreProvider).delete();
-  await ref.read(readStateStoreProvider).clear();
+  // Best-effort: these are only times a chat was last read, and stopping here
+  // would leave this account's state in memory for the next one.
+  await ref.read(readStateStoreProvider).clear().catchError((_) {});
   // Drop the persisted avatar descriptor/blob key, or a new account on this
   // device would re-publish the previous user's avatar (ensureAvatarUploaded
   // short-circuits on the cache hit before reading the new avatarPath).
