@@ -2,9 +2,11 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../app_lock/looking.dart';
 import '../conversation/message_store.dart';
 import '../diagnostics/crash_reporting.dart';
 import '../identity/providers.dart';
+import '../wire/live_connection.dart';
 import 'inbox_state.dart';
 import 'read_report.dart';
 import 'server_unread.dart';
@@ -171,14 +173,18 @@ final totalUnreadProvider = Provider.family<int, String>((ref, selfUsername) {
   return total;
 });
 
-/// [totalUnreadProvider] once it can be trusted, null until then: the room list
-/// is in and the server has sent every room's count on this connection. The app-icon badge waits
-/// for this. Launching used to set it to 0 before the chats had loaded, which
-/// also emptied Notification Center.
+/// [totalUnreadProvider] while it can be trusted, null otherwise: someone is
+/// looking, the phone is connected, and the server has sent every room's count
+/// since both became true. The app-icon badge waits for this; at any other time
+/// the pushes own it. Launching used to set it to 0 before the chats had
+/// loaded, which also emptied Notification Center.
 final knownTotalUnreadProvider = Provider.family<int?, String>((
   ref,
   selfUsername,
 ) {
+  if (!ref.watch(lookingProvider)) return null;
+  // While reconnecting, the connection provider still holds the dead one.
+  if (!ref.watch(connectionUpProvider)) return null;
   if (!ref.watch(inboxSyncedProvider)) return null;
   final fresh = ref.watch(freshUnreadProvider);
   for (final r in ref.watch(inboxStateProvider).rooms) {

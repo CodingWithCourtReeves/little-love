@@ -40,6 +40,7 @@ import '../../inbox/inbox_state.dart';
 import '../../inbox/room_deletion_events.dart';
 import '../../inbox/room_preview.dart';
 import '../../inbox/room.dart';
+import '../../inbox/select_room.dart';
 import '../../outbox/outbox_drain.dart';
 import '../../outbox/outbox_retry.dart';
 import '../../outbox/outbox_store.dart';
@@ -134,7 +135,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     ref.listen<String?>(requestedRoomProvider, (_, roomId) {
       if (roomId == null) return;
       Room? target;
-      for (final r in inbox.rooms) {
+      // Read now, not the list this build captured: a room that just arrived
+      // can be requested before the next build.
+      for (final r in ref.read(inboxStateProvider).rooms) {
         if (r.roomId == roomId) {
           target = r;
           break;
@@ -421,6 +424,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _openChats.add(chat);
     await Navigator.of(context).push(route);
     _openChats.remove(chat);
+    // A chat underneath (a notification was tapped while it was open) is on
+    // screen again. It only claims this on mount, so without this its new
+    // messages would stay unread while being looked at.
+    final below = _openChats.lastOrNull;
+    if (!mounted || below == null) return;
+    ref.read(activeRoomProvider.notifier).state = below.roomId;
+    markRoomRead(ref, below.roomId);
   }
 
   /// A channel was deleted (by either of us). If its chat is open, close it

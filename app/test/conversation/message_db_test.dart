@@ -441,6 +441,31 @@ void main() {
       expect(await db.draftFor('room1'), isNull);
     });
 
+    test('clear wipes reads waiting to be confirmed (sign-out)', () async {
+      final db = await freshDb();
+      await db.savePendingRead('room1', '01A');
+      expect(await db.pendingReads(), {'room1': '01A'});
+      await db.clear();
+      expect(await db.pendingReads(), isEmpty);
+    });
+
+    test('a v9 store upgrades and can save a read', () async {
+      final raw = await databaseFactoryFfi.openDatabase(
+        inMemoryDatabasePath,
+        options: OpenDatabaseOptions(
+          version: MessageDb.schemaVersion,
+          onCreate: MessageDb.onCreate,
+          singleInstance: false,
+        ),
+      );
+      addTearDown(raw.close);
+      await raw.execute('DROP TABLE pending_reads');
+      await MessageDb.onUpgrade(raw, 9, MessageDb.schemaVersion);
+      final db = MessageDb.test(raw);
+      await db.savePendingRead('room1', '01A');
+      expect(await db.pendingReads(), {'room1': '01A'});
+    });
+
     test('clear wipes drafts (sign-out)', () async {
       final db = await freshDb();
       await db.saveDraft('room1', const ComposerDraft(text: 'secret'));

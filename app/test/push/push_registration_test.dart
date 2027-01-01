@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:littlelove/app_lock/looking.dart';
 import 'package:littlelove/inbox/active_room_provider.dart';
 import 'package:littlelove/inbox/inbox_state.dart';
 import 'package:littlelove/inbox/read_report.dart';
@@ -147,7 +148,9 @@ void main() {
     Future<(ProviderContainer, FakePushService)> synced() async {
       final (c, push) = await session(() async => FakePushConnection());
       await c.read(liveConnectionProvider.future);
+      await c.read(accountProvider.future);
       c.read(inboxStateProvider.notifier).setRooms([_room('a'), _room('b')]);
+      c.read(inboxSyncedProvider.notifier).state = true;
       c.listen(badgeSyncProvider('court'), (_, _) {});
       await c.pump();
       return (c, push);
@@ -155,52 +158,113 @@ void main() {
 
     test('is left alone until every count is in', () async {
       final (c, push) = await synced();
-      expect(push.calls, isEmpty);
-      c.read(inboxSyncedProvider.notifier).state = true;
       final counts = c.read(serverUnreadProvider.notifier)..set('a', 2);
       await c.pump();
       expect(push.calls, isEmpty);
-      counts.set('b', 1);
+      counts.set('b', 0);
       await c.pump();
-      expect(push.calls, ['badge 3']);
+      // What was read on another phone leaves Notification Center too.
+      expect(push.calls, ['badge 2', 'keep [a] of [a, b]']);
     });
 
-    test('is set again after a reconnect, even to the same count', () async {
+    test('is set again once the counts are renewed, even to the same '
+        'number', () async {
       final (c, push) = await synced();
-      c.read(inboxSyncedProvider.notifier).state = true;
       final counts = c.read(serverUnreadProvider.notifier)
         ..set('a', 0)
         ..set('b', 0);
       await c.pump();
       push.calls.clear();
-      // A push set the badge to 1 meanwhile, and another device read it.
-      counts.connectionChanged();
+      // A push set the badge to 1 meanwhile, and another phone read it.
+      counts.expire();
       await c.pump();
       expect(push.calls, isEmpty);
       counts
         ..set('a', 0)
         ..set('b', 0);
       await c.pump();
-      expect(push.calls, ['badge 0']);
+      expect(push.calls, ['badge 0', 'keep [] of [a, b]']);
     });
 
-    test('reading a chat takes its notifications away', () async {
+    test('is left to the pushes while nobody is looking', () async {
       final (c, push) = await synced();
+      final counts = c.read(serverUnreadProvider.notifier)
+        ..set('a', 1)
+        ..set('b', 0);
+      await c.pump();
+      push.calls.clear();
+      c.read(lookingProvider.notifier).set(false);
+      counts.set('a', 0);
+      await c.pump();
+      expect(push.calls, isEmpty);
+    });
+
+    test('old counts never overwrite it while reconnecting', () async {
+      var connects = 0;
+      final (c, push) = await session(
+        () => connects++ == 0
+            ? Future.value(FakePushConnection())
+            : Completer<LiveConnection>().future,
+      );
+      await c.read(liveConnectionProvider.future);
+      c.read(inboxStateProvider.notifier).setRooms([_room('a'), _room('b')]);
+      c.read(inboxSyncedProvider.notifier).state = true;
+      c.listen(badgeSyncProvider('court'), (_, _) {});
+      c.read(serverUnreadProvider.notifier)
+        ..set('a', 1)
+        ..set('b', 0);
+      await c.pump();
+      push.calls.clear();
+
+      // Four pushes for b arrive, then a is opened before the phone is back
+      // online.
+      c.invalidate(liveConnectionProvider);
+      await c.pump();
       c.read(readReportProvider.notifier)
         ..received('a', '01JA')
         ..report('a');
       await pumpEventQueue();
-      expect(push.calls, ['clear a']);
+      expect(push.calls, isEmpty);
     });
 
-    test('a chat read elsewhere loses its notifications too', () async {
+    test('opening a chat takes its notifications away, reactions too, and so '
+        'does coming back to it', () async {
       final (c, push) = await synced();
-      final counts = c.read(serverUnreadProvider.notifier)..set('a', 2);
-      await pumpEventQueue();
-      expect(push.calls, isEmpty);
-      counts.set('a', 0);
-      await pumpEventQueue();
+      c.read(activeRoomProvider.notifier).state = 'a';
+      await c.pump();
       expect(push.calls, ['clear a']);
+      c.read(lookingProvider.notifier).set(false);
+      await c.pump();
+      expect(push.calls, ['clear a']);
+      c.read(lookingProvider.notifier).set(true);
+      await c.pump();
+      expect(push.calls, ['clear a', 'clear a']);
+    });
+
+    test('a deleted chat loses its notifications', () async {
+      final (c, push) = await synced();
+      c.read(serverUnreadProvider.notifier)
+        ..set('a', 1)
+        ..set('b', 1);
+      await c.pump();
+      push.calls.clear();
+      c.read(inboxStateProvider.notifier).removeRoom('b');
+      await c.pump();
+      expect(push.calls, ['badge 1', 'keep [a] of [a]']);
+    });
+
+    test('stays clear once signing out has begun', () async {
+      final (c, push) = await synced();
+      final counts = c.read(serverUnreadProvider.notifier)
+        ..set('a', 0)
+        ..set('b', 0);
+      await c.pump();
+      await c.read(pushUnregisterProvider)();
+      await c.pump();
+      push.calls.clear();
+      counts.set('a', 1);
+      await c.pump();
+      expect(push.calls, isEmpty);
     });
   });
 

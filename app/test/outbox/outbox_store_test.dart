@@ -172,4 +172,19 @@ void main() {
     expect(row.notify, isNull);
     expect(row.unsends, isNull);
   });
+
+  test('going back to an older build and returning keeps sending', () async {
+    final db = await databaseFactory.openDatabase(
+      inMemoryDatabasePath,
+      options: OpenDatabaseOptions(
+        version: SqliteOutboxStore.schemaVersion,
+        onCreate: SqliteOutboxStore.onCreate,
+        singleInstance: false,
+      ),
+    );
+    addTearDown(db.close);
+    // The older build only rewinds the version number; the columns stay.
+    await SqliteOutboxStore.onUpgrade(db, 1, SqliteOutboxStore.schemaVersion);
+    expect(await OutboxStore.test(db).pending(), isEmpty);
+  });
 }

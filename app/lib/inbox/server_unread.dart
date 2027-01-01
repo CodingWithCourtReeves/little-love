@@ -14,9 +14,10 @@ class ServerUnreadNotifier extends Notifier<Map<String, int>> {
     state = Map.unmodifiable({...state, roomId: count});
   }
 
-  /// The connection was replaced or lost. The counts stay on screen, but may be
-  /// behind until the server sends them again ([freshUnreadProvider]).
-  void connectionChanged() => ref.read(freshUnreadProvider.notifier)._clear();
+  /// The connection was replaced, or the app was away. The counts stay on
+  /// screen, but may be behind until the server sends them again
+  /// ([freshUnreadProvider]).
+  void expire() => ref.read(freshUnreadProvider.notifier)._clear();
 
   /// Drop a deleted channel's count.
   void forget(String roomId) {
@@ -25,9 +26,9 @@ class ServerUnreadNotifier extends Notifier<Map<String, int>> {
   }
 }
 
-/// The rooms whose count came in over the current connection. The badge is only
-/// set from these: a push may have changed it while this phone was offline, and
-/// an older count would undo that.
+/// The rooms whose count came in over the current connection, since the app was
+/// last opened. The badge is only set from these: a push may have changed it
+/// while this phone was offline or away, and an older count would undo that.
 class FreshUnreadNotifier extends Notifier<Set<String>> {
   @override
   Set<String> build() => const {};

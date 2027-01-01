@@ -61,11 +61,7 @@ class PushRegistration {
   /// The connection the tokens were last re-sent on.
   LiveConnection? _registeredOn;
 
-  bool _stopped = false;
-
-  /// Send nothing more: this account is signing out. Its connection can drop
-  /// and come back before it's gone, which would register this phone again.
-  void stop() => _stopped = true;
+  bool get _stopped => _ref.read(signingOutProvider);
 
   void start() {
     _ref.listen<AsyncValue<LiveConnection>>(liveConnectionProvider, (_, next) {
@@ -158,15 +154,21 @@ final deviceIdStoreProvider = Provider<DeviceIdStore>(
   (_) => SecureDeviceIdStore(const FlutterSecureStorage()),
 );
 
+/// True from the moment an account starts signing out until it's gone. Its
+/// connection is still up then, and can even drop and come back, which would
+/// register this phone again or put a number back on the badge.
+final signingOutProvider = StateProvider<bool>((ref) {
+  ref.watch(_usernameProvider); // Starts over with the next account.
+  return false;
+});
+
 /// Stop notifications for the account signing out: tell the server if it can be
 /// reached, and iOS either way. Without it this phone keeps showing the old
 /// account's messages. Never throws: a failure must not stop a sign-out. A
 /// provider so tests can swap in a no-op.
 final pushUnregisterProvider = Provider<Future<void> Function()>(
   (ref) => () async {
-    if (ref.exists(pushRegistrationProvider)) {
-      ref.read(pushRegistrationProvider)?.stop();
-    }
+    ref.read(signingOutProvider.notifier).state = true;
     try {
       final conn = ref.read(liveConnectionProvider).valueOrNull;
       if (conn != null) {

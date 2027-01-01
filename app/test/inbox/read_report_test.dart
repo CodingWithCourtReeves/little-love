@@ -232,8 +232,18 @@ void main() {
       },
     );
 
-    test('of every chat is unknown until the server has sent them', () {
+    test('forgets everything when the account goes', () async {
       final c = session(offline);
+      final report = c.read(readReportProvider.notifier)..received('a', '01JA');
+      c.invalidate(readReportProvider);
+      c.read(readReportProvider);
+      report.report('a');
+      expect(c.read(readReportProvider), isEmpty);
+    });
+
+    test('of every chat is unknown until the server has sent them', () async {
+      final c = session(() async => _FakeConn());
+      await c.read(liveConnectionProvider.future);
       c.read(inboxStateProvider.notifier).setRooms([
         for (final id in ['room1', 'room2'])
           Room(

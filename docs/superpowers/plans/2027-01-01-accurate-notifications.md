@@ -73,7 +73,9 @@ Older apps drop it as an unknown kind.
 - Outbox rows written by an older app have no label and are sent without one.
 - No em dashes in anything the user reads.
 - The server must be released before the app build that relies on it. The app
-  falls back to its local count when the server sends none.
+  falls back to its local count when the server sends none. The badge has no
+  such fallback: it stays as the pushes set it, so the server goes first and
+  isn't rolled back past this release.
 
 ## Review focus
 
@@ -148,8 +150,8 @@ tests `server/tests/unread_ws.rs`, `push_send_ws.rs`, `push_tokens_store.rs`,
 **Files:** `app/lib/push/*`, `app/ios/Runner/AppDelegate.swift`,
 `app/lib/identity/sign_out.dart`.
 
-- [x] The badge is set only once every room's count has come in on the current
-      connection.
+- [x] The badge is set only while someone is looking, connected, and every
+      room's count has come in since. Opening the app asks for them again.
 - [x] Reading a room removes its notifications from Notification Center.
 - [x] Tokens are sent again on every connection.
 - [x] Sign-out unregisters with the server and with iOS, and clears the badge.

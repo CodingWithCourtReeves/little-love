@@ -61,6 +61,11 @@ class FakePushService implements PushService {
   @override
   Future<void> clearRoom(String roomId) async => calls.add('clear $roomId');
   @override
+  Future<void> keepOnlyUnread({
+    required List<String> unread,
+    required List<String> rooms,
+  }) async => calls.add('keep $unread of $rooms');
+  @override
   Future<void> unregister() async {
     onUnregister?.call();
     calls.add('unregister');

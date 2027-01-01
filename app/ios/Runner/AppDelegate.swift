@@ -295,17 +295,29 @@ import flutter_callkit_incoming
           } else {
             UIApplication.shared.applicationIconBadgeNumber = n
           }
-          // setBadgeCount(0) drops the icon badge but leaves delivered banners in
-          // Notification Center, and those re-assert a badge on the next glance.
-          // When clearing, sweep them too so "I've read everything" really sticks.
-          if n == 0 {
-            center.removeAllDeliveredNotifications()
-          }
         }
         result(nil)
       case "clearRoom":
         if let roomId = call.arguments as? String {
-          Self.clearNotifications(roomId: roomId)
+          Self.clearNotifications { request in
+            request.content.userInfo["room_id"] as? String == roomId
+          }
+        }
+        result(nil)
+      case "keepOnlyUnread":
+        if let args = call.arguments as? [String: [String]],
+          let unread = args["unread"], let rooms = args["rooms"]
+        {
+          Self.clearNotifications { request in
+            guard let roomId = request.content.userInfo["room_id"] as? String else {
+              return false
+            }
+            if !rooms.contains(roomId) { return true }
+            // iOS uses the push's collapse id as the identifier
+            // (`collapse_id` in the server's push.rs).
+            let isReaction = request.identifier == "\(roomId):reaction"
+            return !isReaction && !unread.contains(roomId)
+          }
         }
         result(nil)
       case "unregister":
@@ -480,12 +492,14 @@ import flutter_callkit_incoming
     callPrivacyChannel?.invokeMethod("localRecording", arguments: UIScreen.main.isCaptured)
   }
 
-  /// Remove the delivered notifications that came from one chat.
-  private static func clearNotifications(roomId: String) {
+  /// Remove the delivered notifications that `isDone` picks.
+  private static func clearNotifications(
+    where isDone: @escaping (UNNotificationRequest) -> Bool
+  ) {
     let center = UNUserNotificationCenter.current()
     center.getDeliveredNotifications { delivered in
       let ids = delivered.map(\.request)
-        .filter { $0.content.userInfo["room_id"] as? String == roomId }
+        .filter(isDone)
         .map(\.identifier)
       if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
     }

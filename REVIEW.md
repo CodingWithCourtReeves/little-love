@@ -136,7 +136,8 @@ Both partners hold the room key, so either one can craft any encrypted body.
 ### 4. Read state and replay
 
 - There is one unread count, the server's (`Unread` frames). Nothing else may
-  set the badge, and not before every room's count is in.
+  set the badge, and only while someone is looking, connected, and every room's
+  count has come in since (`knownTotalUnreadProvider`).
 - Every read path (live, replay on reconnect, resume, cold launch) goes through
   `markRoomRead`. It reports the read until the server confirms it, and does
   nothing while the app is in the background or locked.

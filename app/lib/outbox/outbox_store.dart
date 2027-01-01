@@ -130,8 +130,17 @@ class SqliteOutboxStore implements OutboxStore {
 
   static Future<void> onUpgrade(Database db, int oldV, int newV) async {
     if (oldV < 2) {
-      await db.execute('ALTER TABLE outbox ADD COLUMN notify TEXT');
-      await db.execute('ALTER TABLE outbox ADD COLUMN unsends TEXT');
+      // Guarded: going back to an older build only rewinds user_version and
+      // leaves the columns behind, and SQLite has no ADD COLUMN IF NOT EXISTS.
+      // Without this the outbox would never open again, and nothing would send.
+      final have = (await db.rawQuery(
+        'PRAGMA table_info(outbox)',
+      )).map((c) => c['name']).toSet();
+      for (final col in const ['notify', 'unsends']) {
+        if (!have.contains(col)) {
+          await db.execute('ALTER TABLE outbox ADD COLUMN $col TEXT');
+        }
+      }
     }
   }
 

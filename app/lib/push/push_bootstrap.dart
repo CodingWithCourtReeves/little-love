@@ -1,11 +1,10 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../app_lock/looking.dart';
 import '../identity/providers.dart';
 import '../inbox/active_room_provider.dart';
 import '../inbox/inbox_state.dart';
-import '../inbox/read_report.dart';
 import '../inbox/read_state_provider.dart';
-import '../inbox/server_unread.dart';
 import 'push_registration.dart';
 
 /// One-time push wiring, run after the inbox has a partner room. Requests
@@ -74,23 +73,35 @@ final pushBootstrapProvider = Provider<void>((ref) {
 });
 
 /// Keeps the app-icon badge and Notification Center in step with what is
-/// unread. The badge is left as the last push set it until every count is in
-/// ([knownTotalUnreadProvider]), then set on each change and after each
-/// reconnect. Keyed by username (forwarded to [knownTotalUnreadProvider]).
+/// unread. Both are left as the last push set them until the counts can be
+/// trusted ([knownTotalUnreadProvider]), then set on every change, and again
+/// each time the app is opened or reconnects. Keyed by username (forwarded to
+/// [knownTotalUnreadProvider]).
 final badgeSyncProvider = Provider.family<void, String>((ref, selfUsername) {
+  if (ref.watch(signingOutProvider)) return;
   final push = ref.read(pushServiceProvider);
-  // Read here: covers what has no count too, like "reacted to a message".
-  ref.listen(readReportProvider, (before, now) {
-    now.forEach((roomId, upTo) {
-      if (before?[roomId] != upTo) push.clearRoom(roomId);
-    });
-  });
-  // Read on another device.
-  ref.listen(serverUnreadProvider, (before, now) {
-    now.forEach((roomId, count) {
-      if (count == 0 && (before?[roomId] ?? 0) > 0) push.clearRoom(roomId);
-    });
-  });
+
+  // The open chat's notifications go at once, reactions included. Also when
+  // coming back to it: one can arrive just after the app was left.
+  void clearOpen() {
+    final open = ref.read(activeRoomProvider);
+    if (open != null && ref.read(lookingProvider)) push.clearRoom(open);
+  }
+
+  ref.listen(activeRoomProvider, (_, _) => clearOpen());
+  ref.listen(lookingProvider, (_, _) => clearOpen());
+
   final count = ref.watch(knownTotalUnreadProvider(selfUsername));
-  if (count != null) push.setBadge(count);
+  if (count == null) return;
+  push.setBadge(count);
+  final rooms = [for (final r in ref.watch(inboxStateProvider).rooms) r.roomId];
+  push.keepOnlyUnread(
+    unread: [
+      for (final id in rooms)
+        if (ref.watch(roomUnreadCountProvider((me: selfUsername, roomId: id))) >
+            0)
+          id,
+    ],
+    rooms: rooms,
+  );
 });

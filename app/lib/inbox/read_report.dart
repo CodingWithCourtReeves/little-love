@@ -35,6 +35,9 @@ class ReadReportNotifier extends Notifier<Map<String, String>> {
   @override
   Map<String, String> build() {
     _disposed = false;
+    // Riverpod keeps this object when the provider is invalidated (sign-out).
+    _received.clear();
+    _confirmed.clear();
     ref.onDispose(() => _disposed = true);
     ref.listen<AsyncValue<LiveConnection>>(liveConnectionProvider, (_, next) {
       // An error (signed out) can still carry the old, dead connection.
@@ -122,6 +125,13 @@ class ReadReportNotifier extends Notifier<Map<String, String>> {
     _confirmed.remove(roomId);
     if (!state.containsKey(roomId)) return;
     state = Map.unmodifiable({...state}..remove(roomId));
+  }
+
+  /// Send [roomId]'s waiting read again, if there is one: the server just
+  /// counted the room without having confirmed it.
+  void resend(String roomId) {
+    final upTo = state[roomId];
+    if (upTo != null) _send(roomId, upTo);
   }
 
   void _sendAll() => state.forEach(_send);

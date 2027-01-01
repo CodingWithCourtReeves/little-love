@@ -2731,6 +2731,58 @@ void main() {
       },
     );
 
+    test('coming back to the app asks for the counts again', () async {
+      final (container, conn, me, peer) = await setup(roomName: 'Date ideas');
+      conn.emit(
+        RoomsFrame(
+          rooms: [
+            RoomDetail(
+              roomId: 'room1',
+              name: 'Date ideas',
+              members: [_member('court', me), _member('kaitlyn', peer)],
+              createdAt: DateTime.utc(2026, 6, 10),
+            ),
+          ],
+        ),
+      );
+      await pumpUntil(() => _sentOfKind(conn, 'Subscribe').isNotEmpty);
+      conn.emit(const UnreadFrame(roomId: 'room1', count: 1));
+      await pumpUntil(() => container.read(freshUnreadProvider).isNotEmpty);
+
+      container.read(lookingProvider.notifier).set(false);
+      await pumpEventQueue();
+      expect(_sentOfKind(conn, 'Subscribe'), hasLength(1));
+      container.read(lookingProvider.notifier).set(true);
+      // Pushes may have moved the badge meanwhile, so the old count is out.
+      expect(container.read(freshUnreadProvider), isEmpty);
+      await pumpUntil(() => _sentOfKind(conn, 'Subscribe').length == 2);
+      expect(container.read(serverUnreadProvider), {'room1': 1});
+    });
+
+    test('a read the server never confirmed is sent again when it counts '
+        'something new', () async {
+      final (container, conn, _, _) = await setup(roomName: 'Date ideas');
+      container.read(readReportProvider.notifier)
+        ..received('room1', 'm2')
+        ..report('room1');
+      await pumpUntil(() => _sentOfKind(conn, 'MarkRead').length == 1);
+      conn.emit(const UnreadFrame(roomId: 'room1', count: 1));
+      await pumpUntil(() => _sentOfKind(conn, 'MarkRead').length == 2);
+      conn.emit(const UnreadFrame(roomId: 'room1', count: 1, readUpTo: 'm2'));
+      await pumpUntil(() => container.read(readReportProvider).isEmpty);
+      expect(_sentOfKind(conn, 'MarkRead'), hasLength(2));
+    });
+
+    test('something still counted in the open chat is read', () async {
+      final (container, conn, _, _) = await setup(
+        roomName: 'Date ideas',
+        active: true,
+      );
+      container.read(readReportProvider.notifier).received('room1', 'm3');
+      conn.emit(const UnreadFrame(roomId: 'room1', count: 1));
+      await pumpUntil(() => _sentOfKind(conn, 'MarkRead').isNotEmpty);
+    });
+
     test('a dropped partner-chat channel_update is marked read when live in '
         'the open room', () async {
       final (container, conn, me, peer) = await setup(

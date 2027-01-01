@@ -47,10 +47,22 @@ class PushService {
   Future<void> clearRoom(String roomId) =>
       _channel.invokeMethod<void>('clearRoom', roomId);
 
+  /// Take out what has been dealt with elsewhere: everything from a chat that
+  /// isn't in [rooms] any more, and new-message notifications from a chat that
+  /// isn't in [unread]. "Reacted to a message" stays until its chat is opened,
+  /// since it doesn't count as unread and nothing in the app points to it.
+  Future<void> keepOnlyUnread({
+    required List<String> unread,
+    required List<String> rooms,
+  }) => _channel.invokeMethod<void>('keepOnlyUnread', {
+    'unread': unread,
+    'rooms': rooms,
+  });
+
   /// Stop this phone receiving notifications and calls, and clear the badge, the
-  /// notifications already delivered and the partner's name. Works offline: iOS drops the token, and the
-  /// server forgets it the next time Apple refuses it. [requestPermission]
-  /// registers again.
+  /// notifications already delivered and the partner's name. Works offline: iOS
+  /// drops the token, and the server forgets it the next time Apple refuses it.
+  /// [requestPermission] registers again.
   Future<void> unregister() => _channel.invokeMethod<void>('unregister');
 
   /// The APNs environment (`sandbox`/`production`) for this build, resolved

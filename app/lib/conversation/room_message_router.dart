@@ -59,7 +59,8 @@ class RoomMessageRouter {
     unawaited(_sub?.cancel());
     _cancelMarkReadTimers();
     _subscribed.clear();
-    ref.read(serverUnreadProvider.notifier).connectionChanged();
+    _live.clear();
+    ref.read(serverUnreadProvider.notifier).expire();
     _conn = next;
     _sub = next?.incoming.listen(_onFrame);
   }
@@ -68,6 +69,9 @@ class RoomMessageRouter {
   LiveConnection? _conn;
   StreamSubscription<RoomServerFrame>? _sub;
   final Set<String> _subscribed = {};
+
+  /// Rooms whose Subscribe has gone out on [_conn].
+  final Set<String> _live = {};
   // Per-room debounce for the "viewing this room → tell the server I've read up
   // to the latest message" frame. Coalesces a replay burst into a single
   // MarkRead and rechecks selection when it fires (so it survives the
@@ -96,6 +100,20 @@ class RoomMessageRouter {
     TypingFrame(:final roomId) => roomId,
     _ => null,
   };
+
+  /// Someone is looking at the app again. Pushes may have moved the badge while
+  /// they weren't, and iOS can be slow to say that the connection died, so no
+  /// count from before is trusted: subscribe again, which ends with the room's
+  /// count.
+  void onLooking() {
+    ref.read(serverUnreadProvider.notifier).expire();
+    for (final roomId in [..._live]) {
+      unawaited(_sendSubscribe(roomId));
+    }
+    // What arrived in the open chat in the meantime is on screen now.
+    final open = ref.read(activeRoomProvider);
+    if (open != null) markRoomRead(ref, open);
+  }
 
   void _scheduleMarkRead(String roomId) {
     _markReadDebounce[roomId]?.cancel();
@@ -213,6 +231,8 @@ class RoomMessageRouter {
         // build that doesn't label them, which came in before this session.
         if (count > 0 && ref.read(activeRoomProvider) == roomId) {
           markRoomRead(ref, roomId);
+        } else if (readUpTo == null) {
+          report.resend(roomId);
         }
 
       case TypingFrame(:final roomId, :final typing):
@@ -568,6 +588,12 @@ class RoomMessageRouter {
     // frames land on top of the hydrated buffer rather than racing it — the
     // server doesn't replay until it gets the Subscribe.
     await _hydrate(roomId);
+    if (!identical(socket, _conn)) return;
+    await _sendSubscribe(roomId);
+  }
+
+  Future<void> _sendSubscribe(String roomId) async {
+    final socket = _conn;
     final db = await ref.read(messageDbProvider.future);
     // Resume from the local high-water-mark: the server replays only the delta
     // (null on first run → a full seed).
@@ -580,7 +606,9 @@ class RoomMessageRouter {
     await report.loaded;
     if (_deletedRooms.contains(roomId)) return;
     if (!identical(socket, _conn)) return;
-    socket?.send(SubscribeFrame(roomId: roomId, sinceMessageId: hwm).toJson());
+    if (socket == null) return;
+    _live.add(roomId);
+    socket.send(SubscribeFrame(roomId: roomId, sinceMessageId: hwm).toJson());
   }
 
   Future<void> _ingestMessage(MessageFrame f) async {
@@ -963,11 +991,9 @@ final roomMessageRouterProvider = Provider<RoomMessageRouter>((ref) {
     (_, next) => router.attach(next.hasError ? null : next.valueOrNull),
     fireImmediately: true,
   );
-  // Coming back to the app, or unlocking it, with a chat open: what arrived
-  // there in the meantime is on screen now.
+  // Coming back to the app, or unlocking it.
   ref.listen<bool>(lookingProvider, (_, looking) {
-    final open = ref.read(activeRoomProvider);
-    if (looking && open != null) markRoomRead(ref, open);
+    if (looking) router.onLooking();
   });
   ref.onDispose(router.dispose);
   return router;
