@@ -272,6 +272,7 @@ sealed class RoomServerFrame {
           code: json['code']! as String,
           message: (json['message'] as String?) ?? '',
           roomId: json['room_id'] as String?,
+          clientMsgId: json['client_msg_id'] as String?,
         );
       default:
         throw FormatException('unknown room server frame kind: $kind');
@@ -400,6 +401,7 @@ class RoomErrorFrame extends RoomServerFrame {
     required this.code,
     required this.message,
     this.roomId,
+    this.clientMsgId,
   });
   final String code;
   final String message;
@@ -408,6 +410,10 @@ class RoomErrorFrame extends RoomServerFrame {
   /// handler always does), so a caller waiting on one request can tell its
   /// own error from another frame's. Null for older handlers.
   final String? roomId;
+
+  /// The [SendFrame.clientMsgId] of the send this refuses. Null for an error
+  /// about anything else, and from a server that predates the field.
+  final String? clientMsgId;
 }
 
 /// Relayed presence: [from] is composing (or stopped) in [roomId]. Transient —
@@ -574,6 +580,11 @@ class SendFrame {
     required this.bodies,
     required this.clientMsgId,
   });
+
+  /// The longest body the server takes, per recipient. Mirrors MAX_BODY_BYTES
+  /// in server/src/ws.rs. A body is base64, so its length is its byte count.
+  static const maxBodyBytes = 98304;
+
   final String roomId;
 
   /// Map from recipient `x25519_pub_b64` to the addressed ciphertext.

@@ -149,7 +149,7 @@ Future<void> rehydrateOutbox({
         body: body,
         ts: row.createdAt,
         clientMsgId: row.clientMsgId,
-        sendStatus: SendStatus.sending,
+        sendStatus: row.refused ? SendStatus.failed : SendStatus.sending,
         attachment: attachment,
         linkPreview: preview,
         replyTo: replyTo,

@@ -20,14 +20,17 @@ class BuiltThumbnail {
 // screen), so a larger thumb than the old 180px reads much sharper.
 const _maxEdge = 360;
 
-// Hard cap on the encoded thumbnail (raw JPEG bytes). The thumb is base64'd
-// into the descriptor AND the whole envelope is base64'd again when encrypted,
-// so a jpeg of N bytes costs ~N·1.88 in the wire body. The server caps each
-// body at 96 KiB (MAX_BODY_BYTES), so keeping the jpeg ≤44 KiB leaves the body
-// near ~85 KiB with headroom for the key/metadata fields.
-const _maxThumbBytes = 44 * 1024;
+/// Hard cap on an image carried inside a message: a photo or video thumbnail,
+/// or a link preview's picture (raw JPEG bytes).
+///
+/// The bytes are base64'd three times on the way out: into the message's JSON,
+/// then as ciphertext, then with the nonce (`EncryptedBody.toWireString`). Each
+/// adds a third, so N bytes cost ~N·2.37. 30 KiB comes to ~71 KiB of the
+/// 96 KiB the server allows ([SendFrame.maxBodyBytes]). The rest is room for
+/// about 14 KB of caption, reply quote and metadata.
+const maxInlineImageBytes = 30 * 1024;
 
-// Tried high → low; the first encoding that fits [_maxThumbBytes] wins.
+// Tried high → low; the first encoding that fits the byte budget wins.
 const _qualitySteps = [82, 72, 62, 52, 42, 32];
 
 // Smallest long edge we'll shrink to while chasing the byte budget. A thumb
@@ -42,7 +45,10 @@ const _minBudgetEdge = 200;
 /// returns over budget is if a [_minBudgetEdge]-wide image at q32 still doesn't
 /// fit, which doesn't happen for the budgets we use) so an oversized thumb can
 /// never push the encrypted body past the server's per-recipient cap.
-Uint8List _encodeUnderBudget(img.Image image, [int maxBytes = _maxThumbBytes]) {
+Uint8List _encodeUnderBudget(
+  img.Image image, [
+  int maxBytes = maxInlineImageBytes,
+]) {
   var current = image;
   late Uint8List out;
   while (true) {
@@ -65,12 +71,12 @@ Uint8List _encodeUnderBudget(img.Image image, [int maxBytes = _maxThumbBytes]) {
 /// Downscale image [bytes] to a JPEG no wider/taller than [maxEdge] and no
 /// larger than [maxThumbBytes] (quality fitted to the budget). Returns the
 /// original dimensions alongside the thumbnail. Defaults suit inline message
-/// thumbnails; link-preview images pass a smaller budget to stay well under
-/// the per-recipient body cap.
+/// thumbnails. Don't pass a budget over [maxInlineImageBytes] for an image
+/// that travels inside a message.
 Future<BuiltThumbnail> buildImageThumbnail(
   Uint8List bytes, {
   int maxEdge = _maxEdge,
-  int maxThumbBytes = _maxThumbBytes,
+  int maxThumbBytes = maxInlineImageBytes,
 }) async {
   final decoded = img.decodeImage(bytes);
   if (decoded == null) throw const FormatException('undecodable image');

@@ -3143,6 +3143,57 @@ void main() {
     },
   );
 
+  test(
+    'an error naming a send marks that message failed, and no other',
+    () async {
+      final conn = _FakeConn();
+      final outbox = MemoryOutboxStore();
+      final container = await _container(
+        conn: conn,
+        me: await deriveIdentity(seedA),
+        outbox: outbox,
+      );
+      container.read(roomMessageRouterProvider);
+      final msgs = container.read(messageStoreProvider('room1').notifier);
+      for (final id in ['cli-1', 'cli-2']) {
+        await outbox.enqueue(
+          clientMsgId: id,
+          roomId: 'room1',
+          bodies: {'k': 'ct'},
+        );
+        msgs.add(
+          Msg(
+            id: id,
+            from: 'court',
+            to: 'room1',
+            body: 'hi',
+            ts: DateTime.utc(2027, 1, 1),
+            clientMsgId: id,
+            sendStatus: SendStatus.sending,
+          ),
+        );
+      }
+      SendStatus statusOf(String id) => container
+          .read(messageStoreProvider('room1'))
+          .singleWhere((m) => m.id == id)
+          .sendStatus;
+
+      conn.emit(const RoomErrorFrame(code: 'RateLimited', message: ''));
+      conn.emit(
+        const RoomErrorFrame(
+          code: 'Internal',
+          message: '',
+          clientMsgId: 'cli-2',
+        ),
+      );
+      await pumpUntil(() => statusOf('cli-2') == SendStatus.failed);
+
+      expect(statusOf('cli-1'), SendStatus.sending);
+      // Still there, so "tap to retry" has something to send.
+      expect(await outbox.lookup('cli-2'), isNotNull);
+    },
+  );
+
   group('a ReadMarker from the server', () {
     final read = DateTime.utc(2026, 11, 1, 12);
 

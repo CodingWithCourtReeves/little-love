@@ -380,6 +380,10 @@ pub enum RoomServerFrame {
         /// another frame's in flight. Absent for older handlers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_id: Option<String>,
+        /// The `client_msg_id` of the `Send` this refuses, so the app can mark
+        /// that message as failed. Absent for every other error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_msg_id: Option<Uuid>,
     },
 }
 
@@ -783,9 +787,11 @@ mod tests {
             code: error_codes::RATE_LIMITED.into(),
             message: String::new(),
             room_id: None,
+            client_msg_id: None,
         };
         let s = serde_json::to_string(&f).unwrap();
         assert!(!s.contains("room_id"), "{s}");
+        assert!(!s.contains("client_msg_id"), "{s}");
     }
 
     #[test]
@@ -794,10 +800,27 @@ mod tests {
             code: error_codes::PARTNER_CHAT_LOCKED.into(),
             message: String::new(),
             room_id: Some("01J".into()),
+            client_msg_id: None,
         };
         let s = serde_json::to_string(&f).unwrap();
         assert!(s.contains(r#""code":"PartnerChatLocked""#), "{s}");
         assert!(s.contains(r#""room_id":"01J""#), "{s}");
+    }
+
+    #[test]
+    fn error_frame_names_the_refused_send() {
+        let id = Uuid::new_v4();
+        let f = RoomServerFrame::Error {
+            code: error_codes::BODY_TOO_LARGE.into(),
+            message: String::new(),
+            room_id: None,
+            client_msg_id: Some(id),
+        };
+        let s = serde_json::to_string(&f).unwrap();
+        assert_eq!(
+            s,
+            format!(r#"{{"kind":"Error","code":"BodyTooLarge","client_msg_id":"{id}"}}"#)
+        );
     }
 
     #[test]
@@ -838,6 +861,7 @@ mod tests {
             code: error_codes::ALREADY_PAIRED.into(),
             message: "".into(),
             room_id: None,
+            client_msg_id: None,
         };
         let s = serde_json::to_string(&f).unwrap();
         assert!(s.contains(r#""kind":"Error""#));

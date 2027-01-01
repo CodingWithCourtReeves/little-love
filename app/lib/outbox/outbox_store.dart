@@ -5,6 +5,8 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 
+import '../wire/frames.dart';
+
 /// One row in the persistent outbound queue. `bodies` is the v0.3 per-recipient
 /// fan-out map (recipient `x25519_pub_b64` → base64 ciphertext envelope from
 /// [encryptOutgoing]), including the sender's own self-copy. Plaintext is never
@@ -25,6 +27,18 @@ class OutboxRow {
   final DateTime createdAt;
   final int attempts;
   final String? lastError;
+
+  /// Marks a [lastError] that is the server's refusal, not a lost connection.
+  static const refusedPrefix = 'refused:';
+
+  /// Whether the server will refuse this whenever it is sent.
+  bool get tooLarge =>
+      bodies.values.any((body) => body.length > SendFrame.maxBodyBytes);
+
+  /// Whether this send needs the user: it was refused, or is bound to be.
+  /// Everything else in the outbox goes out on its own.
+  bool get refused =>
+      tooLarge || (lastError?.startsWith(refusedPrefix) ?? false);
 }
 
 /// Abstract outbound queue. The production impl is SQLite-backed; tests are

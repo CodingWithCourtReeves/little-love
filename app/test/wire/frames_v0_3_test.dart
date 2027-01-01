@@ -146,6 +146,19 @@ void main() {
     expect((without as RoomErrorFrame).roomId, isNull);
   });
 
+  test('RoomErrorFrame names the refused send when the server does', () {
+    final refused = RoomServerFrame.fromJson(
+      jsonDecode('{"kind":"Error","code":"BodyTooLarge","client_msg_id":"c1"}')
+          as Map<String, Object?>,
+    );
+    expect((refused as RoomErrorFrame).clientMsgId, 'c1');
+
+    final other = RoomServerFrame.fromJson(
+      jsonDecode('{"kind":"Error","code":"BadCode"}') as Map<String, Object?>,
+    );
+    expect((other as RoomErrorFrame).clientMsgId, isNull);
+  });
+
   test('MessageFrame parses read flag (defaults false)', () {
     final unread = RoomServerFrame.fromJson(
       jsonDecode(

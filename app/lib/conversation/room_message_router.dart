@@ -20,6 +20,7 @@ import '../inbox/select_room.dart';
 import '../inbox/room.dart';
 import '../inbox/room_deletion_events.dart';
 import '../inbox/room_removal.dart';
+import '../outbox/outbox_refusal.dart';
 import '../outbox/outbox_store.dart';
 import '../pairing/encryption.dart';
 import '../profile/profile_publish_cache.dart';
@@ -217,6 +218,19 @@ class RoomMessageRouter {
 
       case ProfileFrame():
         await _ingestProfile(f);
+
+      case RoomErrorFrame(:final code, :final clientMsgId?):
+        reportFault(
+          StateError('server refused a send: $code'),
+          StackTrace.current,
+          context: 'send_refused',
+        );
+        await refuseOutboxSend(
+          store: await ref.read(outboxStoreProvider.future),
+          messages: (roomId) => ref.read(messageStoreProvider(roomId).notifier),
+          clientMsgId: clientMsgId,
+          code: code,
+        );
 
       case InviteCreatedFrame():
       case RoomErrorFrame():

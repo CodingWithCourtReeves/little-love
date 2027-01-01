@@ -52,8 +52,13 @@ void main() {
               : Future.value(me),
         ),
         outboxStoreProvider.overrideWith((ref) => Future.value(store)),
-        outboxDrainProvider.overrideWithValue(
-          OutboxDrain(store: store, send: (_, _, _) {}),
+        outboxDrainProvider.overrideWith(
+          (ref) => OutboxDrain(
+            store: store,
+            send: (_, _, _) {},
+            messages: (roomId) =>
+                ref.read(messageStoreProvider(roomId).notifier),
+          ),
         ),
         outboxIdGenProvider.overrideWithValue(() => 'cid-1'),
       ],

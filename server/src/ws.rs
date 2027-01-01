@@ -52,8 +52,10 @@ const MAX_ROOM_NAME_CHARS: usize = 64;
 /// bound, not a product limit.
 const MAX_SEND_RECIPIENTS: usize = 16;
 /// Hard cap on per-recipient ciphertext (base64). 96 KiB fits a long text
-/// message OR a `kind:"file"` envelope whose inline thumbnail is ~5–15 KB
-/// (base64-expanded). Full file bytes never travel in the body — they go to R2.
+/// message OR a `kind:"file"` envelope with an inline thumbnail of up to 30 KiB
+/// (~71 KiB once encoded; see app/lib/attachment/thumbnail.dart). The app mirrors
+/// this as `SendFrame.maxBodyBytes`. Full file bytes never travel in the body —
+/// they go to R2.
 const MAX_BODY_BYTES: usize = 98_304;
 /// Hard cap on a single attachment upload (raw plaintext bytes). 256 MiB,
 /// single presigned PUT, one-shot client-side AEAD (spec §4). Lowered from
@@ -452,6 +454,7 @@ fn send_room_error(tx: &mpsc::UnboundedSender<RoomServerFrame>, code: &str, room
         code: code.to_string(),
         message: String::new(),
         room_id: Some(room_id.to_string()),
+        client_msg_id: None,
     });
 }
 
@@ -460,6 +463,23 @@ fn send_error(tx: &mpsc::UnboundedSender<RoomServerFrame>, code: &str, message: 
         code: code.to_string(),
         message: message.to_string(),
         room_id: None,
+        client_msg_id: None,
+    });
+}
+
+/// An error about one `Send`, naming the message it refuses. It leaves out the
+/// room: the delete sheet takes any error naming its room for its own answer.
+fn send_refusal(
+    tx: &mpsc::UnboundedSender<RoomServerFrame>,
+    code: &str,
+    message: &str,
+    client_msg_id: Uuid,
+) {
+    let _ = tx.send(RoomServerFrame::Error {
+        code: code.to_string(),
+        message: message.to_string(),
+        room_id: None,
+        client_msg_id: Some(client_msg_id),
     });
 }
 
@@ -1326,30 +1346,31 @@ async fn handle_send(
     client_msg_id: Uuid,
     tx: &mpsc::UnboundedSender<RoomServerFrame>,
 ) {
+    let refuse = |code: &str, message: &str| send_refusal(tx, code, message, client_msg_id);
     let store = match state.store.as_ref() {
         Some(s) => s,
         None => {
-            send_error(tx, "Internal", "store unavailable");
+            refuse("Internal", "store unavailable");
             return;
         }
     };
     if bodies.len() > MAX_SEND_RECIPIENTS {
-        send_error(tx, error_codes::BODY_TOO_LARGE, "too many recipients");
+        refuse(error_codes::BODY_TOO_LARGE, "too many recipients");
         return;
     }
     if bodies.values().any(|b| b.len() > MAX_BODY_BYTES) {
-        send_error(tx, error_codes::BODY_TOO_LARGE, "ciphertext too large");
+        refuse(error_codes::BODY_TOO_LARGE, "ciphertext too large");
         return;
     }
     match is_member(store.pool(), room_id, me.id).await {
         Ok(true) => {}
         Ok(false) => {
-            send_error(tx, error_codes::UNKNOWN_ROOM, "");
+            refuse(error_codes::UNKNOWN_ROOM, "");
             return;
         }
         Err(e) => {
             warn!("is_member failed: {e}");
-            send_error(tx, "Internal", "");
+            refuse("Internal", "");
             return;
         }
     }
@@ -1357,7 +1378,7 @@ async fn handle_send(
         Ok(m) => m,
         Err(e) => {
             warn!("members_for_room: {e}");
-            send_error(tx, "Internal", "");
+            refuse("Internal", "");
             return;
         }
     };
@@ -1378,7 +1399,7 @@ async fn handle_send(
         required.insert(self_key.clone());
     }
     if required != provided {
-        send_error(tx, error_codes::FAN_OUT_MISMATCH, "");
+        refuse(error_codes::FAN_OUT_MISMATCH, "");
         return;
     }
 
@@ -1420,7 +1441,7 @@ async fn handle_send(
     }
     if let Err(e) = store.insert_many(&rows).await {
         error!("store.insert_many failed: {e}");
-        send_error(tx, "Internal", "");
+        refuse("Internal", "");
         return;
     }
     for m in &members {

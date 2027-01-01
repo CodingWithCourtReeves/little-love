@@ -77,11 +77,8 @@ String? firstUrl(String text) {
 }
 
 // Bigger than an inline message thumb because the card shows it at full aspect
-// ratio. Capped so the whole message (image is base64'd into the body, then
-// the body is encrypted + base64'd again ≈ 1.8×) stays under the 96 KiB
-// per-recipient body limit even alongside the text/title/description.
+// ratio. The byte budget is the same ([maxInlineImageBytes]).
 const _previewMaxImageEdge = 600;
-const _previewMaxImageBytes = 40 * 1024;
 const _fetchTimeout = Duration(seconds: 6);
 
 /// Fetch a [LinkPreview] for [url] from the SENDER's device. Best-effort:
@@ -160,7 +157,6 @@ Future<({String b64, int width, int height})?> _fetchImageThumb(
     final thumb = await buildImageThumbnail(
       resp.bodyBytes,
       maxEdge: _previewMaxImageEdge,
-      maxThumbBytes: _previewMaxImageBytes,
     );
     return (
       b64: base64.encode(thumb.jpeg),

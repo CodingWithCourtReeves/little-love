@@ -42,7 +42,11 @@ void main() {
     final store = MemoryOutboxStore();
     final (c, _) = await setUpRow(store);
     final sent = <String>[];
-    final drain = OutboxDrain(store: store, send: (_, _, id) => sent.add(id));
+    final drain = OutboxDrain(
+      store: store,
+      send: (_, _, id) => sent.add(id),
+      messages: (roomId) => c.read(messageStoreProvider(roomId).notifier),
+    );
 
     await retryOutboxSend(
       store: store,
@@ -62,7 +66,11 @@ void main() {
       'non-retryable clock)', () async {
     final store = _PendingFails();
     final (c, _) = await setUpRow(store);
-    final drain = OutboxDrain(store: store, send: (_, _, _) {});
+    final drain = OutboxDrain(
+      store: store,
+      send: (_, _, _) {},
+      messages: (roomId) => c.read(messageStoreProvider(roomId).notifier),
+    );
 
     await retryOutboxSend(
       store: store,
@@ -82,7 +90,11 @@ void main() {
     final c = ProviderContainer();
     addTearDown(c.dispose);
     c.read(messageStoreProvider('r1').notifier).add(_failed());
-    final drain = OutboxDrain(store: store, send: (_, _, _) {});
+    final drain = OutboxDrain(
+      store: store,
+      send: (_, _, _) {},
+      messages: (roomId) => c.read(messageStoreProvider(roomId).notifier),
+    );
 
     await retryOutboxSend(
       store: store,

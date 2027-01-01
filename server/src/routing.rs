@@ -75,6 +75,7 @@ mod tests {
             code: error_codes::UNKNOWN_ROOM.into(),
             message: "".into(),
             room_id: None,
+            client_msg_id: None,
         }
     }
 

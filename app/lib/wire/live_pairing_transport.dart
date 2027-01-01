@@ -15,7 +15,7 @@ import 'live_connection.dart';
 ///
 /// FIFO queue per kind: the next matching frame resolves the head of the
 /// queue. A `RoomError` resolves the oldest pending call (createInvite
-/// first, then consumeInvite).
+/// first, then consumeInvite), unless it names a refused message.
 class LivePairingTransport implements PairingTransport {
   LivePairingTransport(this._conn) {
     _sub = _conn.incoming.listen(_onFrame);
@@ -63,7 +63,9 @@ class LivePairingTransport implements PairingTransport {
           _pendingConsume.removeAt(0).complete(frame);
         }
       case RoomErrorFrame():
-        // Errors carry no request correlation id, so we dispatch by fixed queue
+        // A refused message, handled by RoomMessageRouter.
+        if (frame.clientMsgId != null) break;
+        // Other errors carry no correlation id, so we dispatch by fixed queue
         // priority: createInvite first, then consumeInvite. PairingScreen can
         // have both kinds in flight at once (it mints its own invite in
         // initState while the deep-link auto-join consumes the partner's), so
