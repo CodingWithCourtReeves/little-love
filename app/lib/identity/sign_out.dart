@@ -8,6 +8,7 @@ import '../channel/pending_channel_actions.dart';
 import '../conversation/draft_preview_state.dart';
 import '../conversation/message_db.dart';
 import '../conversation/room_hydration_state.dart';
+import '../conversation/room_message_router.dart';
 import '../conversation/staged_media_store.dart';
 import '../diagnostics/crash_reporting.dart';
 import '../inbox/active_room_provider.dart';
@@ -19,16 +20,14 @@ import '../outbox/outbox_store.dart';
 import '../profile/profile_publish_cache.dart';
 import '../profile/profile_store.dart';
 import '../push/push_registration.dart';
+import '../wire/live_connection.dart';
 import 'providers.dart';
 
 /// Deletes the on-disk decrypted media cache. A missing folder is fine. A
 /// provider so widget tests (fake-async zone, where real file I/O never
 /// completes) can swap in a no-op.
 final attachmentCacheWipeProvider = Provider<Future<void> Function()>(
-  (ref) =>
-      () => attachmentsCacheDir().then((d) async {
-        if (await d.exists()) await d.delete(recursive: true);
-      }),
+  (_) => wipeAttachmentsCache,
 );
 
 /// Sign the current account out of this device: wipe the local identity and all
@@ -41,31 +40,45 @@ final attachmentCacheWipeProvider = Provider<Future<void> Function()>(
 /// cascades to tear down the live socket and identity (both watch it).
 Future<void> signOut(WidgetRef ref) async {
   var keyGone = false;
+  // Only if it's running: making one here would open a connection.
+  final router = ref.exists(roomMessageRouterProvider)
+      ? ref.read(roomMessageRouterProvider)
+      : null;
   try {
-    await _signOut(ref, onKeyGone: () => keyGone = true);
+    await _signOut(ref, router: router, onKeyGone: () => keyGone = true);
   } catch (_) {
     if (keyGone) {
       // Too late to stay signed in. Notifications stay off, and the socket and
       // identity, which both watch this, go down. Signing out again finishes it.
       ref.invalidate(accountProvider);
     } else {
-      // Still signed in, so this phone should go on getting notifications:
-      // start over with registering it.
+      // Still signed in, so this phone should go on working: register it for
+      // notifications again, send photos, and get the messages back over a new
+      // connection.
       ref.invalidate(signingOutProvider);
       ref.invalidate(pushRegistrationProvider);
+      ref.invalidate(mediaUploaderProvider);
+      ref.invalidate(liveConnectionProvider);
     }
     rethrow;
+  } finally {
+    router?.start();
   }
 }
 
 Future<void> _signOut(
   WidgetRef ref, {
+  required RoomMessageRouter? router,
   required void Function() onKeyGone,
 }) async {
   final username = ref.read(accountProvider).valueOrNull?.username;
 
   // While the connection is still up.
   await ref.read(pushUnregisterProvider)();
+
+  // No more messages, and none half saved: the connection is up until the end,
+  // and one that arrived after the wipe below would stay for the next account.
+  await router?.stop();
 
   // Cut off photos being sent first and wait until they have let go, so nothing
   // below races with them.
@@ -111,8 +124,9 @@ Future<void> _signOut(
   // short-circuits on the cache hit before reading the new avatarPath).
   await ref
       .read(profilePublishCacheProvider)
-      .setAvatar(null, null)
+      .clearForSignOut()
       .catchError((_) {});
+  ref.invalidate(profilePublishCacheProvider);
   // Clear the crash-reporting opt-in so a new account on this device doesn't
   // inherit the previous user's consent (and stop any live transmission now).
   await CrashReporting.onSignOut().catchError((_) {});

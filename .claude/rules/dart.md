@@ -136,6 +136,13 @@ also needs a device install via `scripts/ios-deploy.sh` (see `CLAUDE.md`,
 - **Every new persisted store, cache, pref, index or keychain item must be
   wiped (and awaited) in `identity/sign_out.dart`**, and its providers
   invalidated. Include side tables (FTS shadow tables were missed once).
+- The socket stays up until sign-out ends, so anything that saves after an
+  `await` (a decrypt, a download, an upload) can land **after** the wipe. It is
+  stopped and waited for first (`RoomMessageRouter.stop`,
+  `MediaUploader.stop`), or its store drops late writes
+  (`wipeAttachmentsCache`, `ReadStateStore.clear`).
+- Measure how long something took, or how long the app was away, with
+  `steadyNow()` when it guards something. Anyone can set `DateTime.now()`.
 - The router applies each frame to the in-memory `MessageStore` and to
   `MessageDb` with identical semantics. Hydrate from the DB **before** sending
   `SubscribeFrame`.

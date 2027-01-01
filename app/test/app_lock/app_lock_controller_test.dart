@@ -42,7 +42,7 @@ class _Harness {
   _Harness(this.container, this.auth);
   final ProviderContainer container;
   final _FakeAuth auth;
-  var now = DateTime.utc(2026, 10, 31, 12);
+  var now = const Duration(hours: 12);
   var callOnScreen = false;
   LocalAccount? account = _account;
 
@@ -99,7 +99,7 @@ Future<void> _leaveAndReturn(WidgetTester t, _Harness h, Duration away) async {
   t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
   t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
   await t.pump();
-  h.now = h.now.add(away);
+  h.now += away;
   t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
   t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
   t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -172,6 +172,13 @@ void main() {
     expect(h.auth.prompts, before + 1);
   });
 
+  testWidgets('a clock that went backwards while away locks', (t) async {
+    final h = await _mount(t);
+    h.auth.answer = false;
+    await _leaveAndReturn(t, h, const Duration(hours: -3));
+    expect(h.status, AppLockStatus.locked);
+  });
+
   testWidgets('"Immediately" locks on any return', (t) async {
     final h = await _mount(
       t,
@@ -204,7 +211,7 @@ void main() {
     // leaving the foreground.
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     await t.pump();
-    h.now = h.now.add(const Duration(hours: 2));
+    h.now += const Duration(hours: 2);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await t.pump();
     await t.pump();
@@ -219,7 +226,7 @@ void main() {
     final h = await _mount(t);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     await t.pump();
-    h.now = h.now.add(const Duration(hours: 2));
+    h.now += const Duration(hours: 2);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await t.pump();
     expect(h.status, AppLockStatus.unlocked);
@@ -319,7 +326,7 @@ void main() {
     expect(find.byKey(const Key('app-lock-screen')), findsOneWidget);
 
     // Back within the grace: the cover lifts with no second prompt.
-    h.now = h.now.add(const Duration(seconds: 5));
+    h.now += const Duration(seconds: 5);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);

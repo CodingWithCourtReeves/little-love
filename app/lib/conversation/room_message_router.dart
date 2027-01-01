@@ -55,6 +55,9 @@ class RoomMessageRouter {
   /// the old one. Resets what was per-socket: the server sends the room list
   /// again on a new socket, and rooms must be re-subscribed from it.
   void attach(LiveConnection? next) {
+    // A connection made while signing out still belongs to the old account.
+    if (_stopped) _refused = next ?? _refused;
+    if (identical(next, _refused)) next = null;
     if (identical(next, _conn)) return;
     unawaited(_sub?.cancel());
     _cancelMarkReadTimers();
@@ -62,7 +65,44 @@ class RoomMessageRouter {
     _live.clear();
     ref.read(serverUnreadProvider.notifier).expire();
     _conn = next;
-    _sub = next?.incoming.listen(_onFrame);
+    _sub = next?.incoming.listen(_receive);
+  }
+
+  /// Stop handling messages (sign-out), and return once nothing here can save
+  /// one any more, so a wipe after it misses nothing. [start] ends it.
+  Future<void> stop() async {
+    _stopped = true;
+    attach(_conn);
+    while (_handling.isNotEmpty) {
+      await Future.wait([..._handling]);
+    }
+  }
+
+  /// Follow connections again, from the next new one: the one it was stopped on
+  /// has lost frames, and belongs to the account that signed out.
+  void start() => _stopped = false;
+
+  bool _stopped = false;
+
+  /// The last connection seen while stopped; never followed again.
+  LiveConnection? _refused;
+
+  /// Frames being handled right now, for [stop] to wait for.
+  final Set<Future<void>> _handling = {};
+
+  Future<void> _receive(RoomServerFrame f) async {
+    // A partner's photo can take a minute to download, too long to hold up a
+    // sign-out. It is only kept in memory, and the download itself saves
+    // nothing once the cache is wiped.
+    if (f is ProfileFrame) return _onFrame(f);
+    final done = Completer<void>();
+    _handling.add(done.future);
+    try {
+      await _onFrame(f);
+    } finally {
+      _handling.remove(done.future);
+      done.complete();
+    }
   }
 
   final Ref ref;
@@ -688,7 +728,8 @@ class RoomMessageRouter {
     // The room may have been deleted while this frame awaited its decrypt
     // (it passed the guard in [_onFrame] first). Re-check after the last
     // await and before touching the store, which the purge just disposed.
-    if (_deletedRooms.contains(f.roomId)) return;
+    // Signing out needs no more than what is already being written.
+    if (_stopped || _deletedRooms.contains(f.roomId)) return;
     final store = ref.read(messageStoreProvider(f.roomId).notifier);
     // A reaction isn't a timeline bubble: apply it onto its target and stop.
     // The sender's own self-copy still rides the outbox, so drop that row on

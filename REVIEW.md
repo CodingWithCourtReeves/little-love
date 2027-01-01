@@ -176,6 +176,8 @@ Both partners hold the room key, so either one can craft any encrypted body.
 - Does the change add anything persisted (store, cache, pref, FTS/index
   table, keychain item)? Then it must be wiped on sign-out per
   `dart.md § Persistence`, or the next account on the device inherits it.
+- Does it save after an `await`? Then a sign-out can wipe in between, and the
+  save must be stopped, waited for, or dropped.
 
 ### 7. Server handler gating
 

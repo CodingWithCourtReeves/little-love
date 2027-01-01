@@ -27,6 +27,7 @@ import '../identity/account_local.dart';
 import '../identity/providers.dart';
 import 'app_lock_settings.dart';
 import 'device_auth.dart';
+import 'steady_clock.dart';
 
 enum AppLockStatus {
   /// The app is showing normally.
@@ -42,8 +43,9 @@ enum AppLockStatus {
 
 class AppLockController extends Notifier<AppLockStatus>
     with WidgetsBindingObserver {
-  /// When the app last went to the background; null while in the foreground.
-  DateTime? _leftAt;
+  /// When the app last went to the background, by [appLockClockProvider]; null
+  /// while in the foreground.
+  Duration? _leftAt;
 
   /// Re-entrancy guard for [unlock]; reset in `finally`.
   bool _authenticating = false;
@@ -131,8 +133,10 @@ class AppLockController extends Notifier<AppLockStatus>
     }
     final away = leftAt == null
         ? Duration.zero
-        : ref.read(appLockClockProvider)().difference(leftAt);
-    if (leftAt != null && away >= settings.lockAfter.duration) {
+        : ref.read(appLockClockProvider)() - leftAt;
+    // Time can't run backwards; if it ever seems to, lock.
+    if (leftAt != null &&
+        (away.isNegative || away >= settings.lockAfter.duration)) {
       state = AppLockStatus.locked;
       _prompt();
     } else {
@@ -188,10 +192,10 @@ class AppLockController extends Notifier<AppLockStatus>
   }
 }
 
-/// The clock the grace period is measured with. Tests override it.
-final appLockClockProvider = Provider<DateTime Function()>(
-  (ref) => DateTime.now,
-);
+/// The clock the grace period is measured with. Not the phone's date and time:
+/// setting those back would keep the app open for whoever is holding it. Tests
+/// override it.
+final appLockClockProvider = Provider<Duration Function()>((_) => steadyNow);
 
 /// Whether the in-app call screen is up right now. A seam so the lock's tests
 /// don't have to build the real call stack.

@@ -14,6 +14,9 @@ import 'package:littlelove/conversation/link_preview.dart';
 import 'package:littlelove/conversation/composer_draft.dart';
 import 'package:littlelove/conversation/draft_preview_state.dart';
 import 'package:littlelove/conversation/room_hydration_state.dart';
+import 'package:littlelove/conversation/room_message_router.dart';
+import 'package:littlelove/attachment/media_uploader.dart';
+import 'package:littlelove/profile/profile_publish_cache.dart';
 import 'package:littlelove/conversation/message_db.dart';
 import 'package:littlelove/conversation/staged_media_store.dart';
 import 'package:littlelove/conversation/message_search.dart';
@@ -180,6 +183,23 @@ class _FakeMessageDb implements MessageDb {
   Future<ComposerDraft?> draftFor(String roomId) async => null;
   @override
   Future<void> saveDraft(String roomId, ComposerDraft draft) async {}
+}
+
+/// Notes when sign-out stops and starts it.
+class _RecordingRouter extends RoomMessageRouter {
+  _RecordingRouter(this.log, {required super.ref});
+  final List<String> log;
+  @override
+  Future<void> stop() async => log.add('stop');
+  @override
+  void start() => log.add('start');
+}
+
+class _LoggingMessageDb extends _FakeMessageDb {
+  _LoggingMessageDb(this.log);
+  final List<String> log;
+  @override
+  Future<void> clear() async => log.add('wipe');
 }
 
 class _FakePathProvider extends PathProviderPlatform {
@@ -530,4 +550,102 @@ void main() {
 
     expect(Directory('${tmp.path}/attachments').existsSync(), isFalse);
   });
+
+  /// Sign out with a running message router; what happened, in order.
+  Future<List<String>> routerLog(
+    WidgetTester t, {
+    Keystore? keystore,
+    void Function(WidgetRef ref)? before,
+    void Function(WidgetRef ref)? after,
+  }) async {
+    final log = <String>[];
+    final ref = await _mountRef(t, [
+      ...baseOverrides(
+        _GatedOutbox(Future<void>.value()),
+        _LoggingMessageDb(log),
+      ),
+      if (keystore != null) keystoreProvider.overrideWithValue(keystore),
+      accountProvider.overrideWith(
+        (_) async => LocalAccount(
+          username: 'court',
+          ed25519PubBase64: '',
+          x25519PubBase64: '',
+          createdAt: DateTime.utc(2026),
+        ),
+      ),
+      roomMessageRouterProvider.overrideWith(
+        (ref) => _RecordingRouter(log, ref: ref),
+      ),
+      liveConnectionProvider.overrideWith((_) {
+        log.add('connect');
+        return Completer<LiveConnection>().future;
+      }),
+    ]);
+    ref.read(roomMessageRouterProvider);
+    await ref.read(accountProvider.future);
+    before?.call(ref);
+    try {
+      await signOut(ref);
+    } on FileSystemException catch (_) {
+      // The caller made it fail.
+    }
+    after?.call(ref);
+    await t.pumpAndSettle();
+    return log;
+  }
+
+  testWidgets('messages stop arriving before the wipe, and start again for '
+      'the next account', (t) async {
+    final log = await routerLog(t);
+    expect(log.where((e) => e != 'connect'), ['stop', 'wipe', 'start']);
+  });
+
+  testWidgets('a sign-out that fails with the account intact goes back to '
+      'work: a new connection, messages and photo uploads', (t) async {
+    late MediaUploader uploader;
+    final log = await routerLog(
+      t,
+      keystore: _StuckKeystore(),
+      before: (ref) {
+        ref.listenManual(liveConnectionProvider, (_, _) {});
+        uploader = ref.read(mediaUploaderProvider);
+      },
+      after: (ref) => expect(
+        identical(ref.read(mediaUploaderProvider), uploader),
+        isFalse,
+        reason: 'the stopped one never sends again',
+      ),
+    );
+    expect(log, ['connect', 'stop', 'wipe', 'start', 'connect']);
+  });
+
+  testWidgets('a profile photo that finishes uploading during sign-out is '
+      'not remembered for the next account', (t) async {
+    final ref = await _mountRef(
+      t,
+      baseOverrides(_GatedOutbox(Future<void>.value()), _FakeMessageDb()),
+    );
+    final uploading = ref.read(profilePublishCacheProvider);
+    await signOut(ref);
+    await t.pumpAndSettle();
+
+    await uploading.setAvatar(_avatar, 'BLOB');
+    final next = ref.read(profilePublishCacheProvider);
+    expect(await next.avatar(), isNull);
+    await next.setAvatar(_avatar, 'BLOB');
+    expect(await next.avatarKey(), 'BLOB');
+  });
 }
+
+const _avatar = AttachmentDescriptor(
+  blobKey: 'BLOB',
+  contentKeyB64: '',
+  nonceB64: '',
+  mime: 'image/jpeg',
+  filename: 'avatar.jpg',
+  size: 1,
+  width: 1,
+  height: 1,
+  durationMs: null,
+  thumbB64: '',
+);

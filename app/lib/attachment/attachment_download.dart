@@ -48,6 +48,39 @@ Future<Directory> attachmentsCacheDir() async => Directory(
   p.join((await getApplicationSupportDirectory()).path, 'attachments'),
 );
 
+/// How many times the cache has been wiped. A download that started before a
+/// wipe belongs to the account that signed out, and isn't saved.
+int _wipes = 0;
+
+/// Downloads being written to disk right now.
+final _saving = <Future<void>>{};
+
+/// Delete the whole cache (sign-out). A download still on its way fails instead
+/// of saving its file afterwards, where the next account would find it.
+Future<void> wipeAttachmentsCache() async {
+  _wipes++;
+  // One that is already writing could put its file back, or make the delete
+  // fail halfway.
+  await Future.wait([..._saving]);
+  final dir = await attachmentsCacheDir();
+  if (await dir.exists()) await dir.delete(recursive: true);
+}
+
+/// Write [bytes] to [file] in one step: temp then rename, so a crash mid-write
+/// can't leave a truncated file masquerading as a complete cache hit.
+Future<void> _save(File file, List<int> bytes) async {
+  final done = Completer<void>();
+  _saving.add(done.future);
+  try {
+    final tmp = File('${file.path}.part');
+    await tmp.writeAsBytes(bytes, flush: true);
+    await tmp.rename(file.path);
+  } finally {
+    _saving.remove(done.future);
+    done.complete();
+  }
+}
+
 /// Where [d] is cached in [dir]. Every path to a cached file is built here: the
 /// blob key and file name come out of a message, so a key that isn't a plain
 /// name throws [FormatException] instead of reaching the file system.
@@ -124,6 +157,7 @@ Future<File> _fetch(
   Duration timeout,
   Duration stall,
 ) async {
+  final wipes = _wipes;
   final cached = await cachedMediaFile(descriptor);
   if (await cached.exists()) return cached;
 
@@ -150,11 +184,9 @@ Future<File> _fetch(
       nonce: base64ToBytes(descriptor.nonceB64),
       ciphertext: await http.ByteStream(res.stream.timeout(stall)).toBytes(),
     );
-    // Write atomically: temp then rename, so a crash mid-write can't leave a
-    // truncated file masquerading as a complete cache hit.
-    final tmp = File('${cached.path}.part');
-    await tmp.writeAsBytes(plain, flush: true);
-    await tmp.rename(cached.path);
+    // No await between this and the write, which a wipe waits for.
+    if (wipes != _wipes) throw http.ClientException('signed out');
+    await _save(cached, plain);
     return cached;
   } finally {
     if (httpClient == null) client.close();

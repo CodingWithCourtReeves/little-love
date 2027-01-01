@@ -128,4 +128,37 @@ void main() {
     await expectLater(get(), throwsA(isA<http.ClientException>()));
     expect(await (await get()).readAsString(), 'hi');
   });
+
+  test('a photo still downloading when the cache is wiped is never '
+      'saved', () async {
+    final answer = Completer<http.Response>();
+    final asked = Completer<void>();
+    final got = fetchAndDecrypt(
+      conn: _Conn(),
+      descriptor: photo,
+      httpClient: MockClient((_) {
+        asked.complete();
+        return answer.future;
+      }),
+    );
+    await asked.future;
+
+    await wipeAttachmentsCache();
+    // Anything that looks a photo up makes the folder again.
+    final file = await cachedMediaFile(photo);
+    answer.complete(http.Response.bytes(ciphertext, 200));
+
+    await expectLater(got, throwsA(isA<http.ClientException>()));
+    expect(file.parent.listSync(), isEmpty);
+  });
+
+  test('photos download again after a wipe', () async {
+    await wipeAttachmentsCache();
+    final file = await fetchAndDecrypt(
+      conn: _Conn(),
+      descriptor: photo,
+      httpClient: MockClient((_) async => http.Response.bytes(ciphertext, 200)),
+    );
+    expect(await file.readAsString(), 'hi');
+  });
 }
