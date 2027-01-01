@@ -357,14 +357,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         onPickMedia: () => _pickMedia(context),
         onSendMedia: (items, caption, replyTo) =>
             _sendStaged(ref, room, context, items, caption, replyTo),
-        onReact: (targetId, emoji) => _sendReaction(ref, room, targetId, emoji),
+        onReact: (targetId, emoji, photo) =>
+            _sendReaction(ref, room, targetId, emoji, photo),
         onDelete: (targetId) => _sendDelete(ref, room, targetId),
         onEdit: (targetId, newText) => _sendEdit(ref, room, targetId, newText),
         onCancelSend: (clientMsgId) => _cancelSend(ref, room, clientMsgId),
         onDeleteForMe: (targetId) => _deleteForMe(ref, room, targetId),
         onTyping: (typing) => _sendTyping(ref, room, typing),
-        onOpenAttachment: (descriptor) =>
-            _openAttachment(ref, room, context, descriptor),
+        onOpenMedia: (msg, photo) =>
+            _openAttachment(ref, room, context, msg.media[photo]),
         onSendVoice: (rec, replyTo) =>
             _sendVoice(ref, room, context, rec, replyTo),
         // The partner DM is unnamed by definition; renaming it would give it a
@@ -816,10 +817,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     Room room,
     String targetId,
     String emoji,
+    int photo,
   ) async {
     ref
         .read(messageStoreProvider(room.roomId).notifier)
-        .applyReaction(targetId, _me, emoji);
+        .applyReaction(targetId, _me, emoji, photo: photo);
     final clientMsgId = ref.read(outboxIdGenProvider)();
     try {
       final me = await ref.read(currentIdentityProvider.future);
@@ -827,7 +829,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         room: room,
         me: me,
         selfUsername: _me,
-        plaintext: ReactionContent(targetId: targetId, emoji: emoji).encode(),
+        plaintext: ReactionContent(
+          targetId: targetId,
+          emoji: emoji,
+          photo: photo,
+        ).encode(),
         cache: ref.read(roomKeyCacheProvider),
         clientMsgId: clientMsgId,
       );

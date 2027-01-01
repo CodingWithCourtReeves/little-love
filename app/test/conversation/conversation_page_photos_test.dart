@@ -98,7 +98,7 @@ ProviderContainer _container() {
 Future<void> _open(
   WidgetTester tester,
   ProviderContainer c, {
-  void Function(AttachmentDescriptor)? onOpen,
+  void Function(Msg, int)? onOpen,
   void Function(String)? onRetry,
 }) async {
   await c.read(accountProvider.future);
@@ -113,7 +113,7 @@ Future<void> _open(
           onSend: (_, _) {},
           onPickMedia: () async => const [],
           onSendMedia: (_, _, _) async {},
-          onOpenAttachment: onOpen,
+          onOpenMedia: onOpen,
           onRetry: onRetry,
         ),
       ),
@@ -302,14 +302,19 @@ void main() {
     });
 
     testWidgets('opens when tapped, or retries if it failed', (tester) async {
-      final opened = <AttachmentDescriptor>[];
+      final opened = <(String, int)>[];
       final retried = <String>[];
       final c = _container();
       final store = c.read(messageStoreProvider('r1').notifier)..add(_msg());
-      await _open(tester, c, onOpen: opened.add, onRetry: retried.add);
+      await _open(
+        tester,
+        c,
+        onOpen: (m, i) => opened.add((m.id, i)),
+        onRetry: retried.add,
+      );
       await tester.tap(find.byKey(const Key('photo-p1')));
       await tester.pump(const Duration(milliseconds: 400));
-      expect(opened, [_photo]);
+      expect(opened, [('p1', 0)]);
       expect(retried, isEmpty);
 
       store.updateStatus('p1', SendStatus.failed);

@@ -6,7 +6,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:littlelove/conversation/chat_info_page.dart';
-import 'package:littlelove/attachment/attachment_descriptor.dart';
 import 'package:littlelove/conversation/conversation_page.dart';
 import 'package:littlelove/conversation/link_preview.dart';
 import 'package:littlelove/conversation/message_store.dart';
@@ -295,7 +294,7 @@ void main() {
         ],
       );
       addTearDown(container.dispose);
-      void viewer(AttachmentDescriptor _) {}
+      void viewer(Msg _, int _) {}
       await tester.pumpWidget(
         UncontrolledProviderScope(
           container: container,
@@ -305,7 +304,7 @@ void main() {
               room: _roomA(),
               selfUsername: 'court',
               onSend: (_, _) {},
-              onOpenAttachment: viewer,
+              onOpenMedia: viewer,
             ),
           ),
         ),
@@ -314,7 +313,7 @@ void main() {
       await tester.tap(find.byKey(const Key('room-title-pill')));
       await tester.pumpAndSettle();
       expect(
-        tester.widget<ChatInfoPage>(find.byType(ChatInfoPage)).onOpenAttachment,
+        tester.widget<ChatInfoPage>(find.byType(ChatInfoPage)).onOpenMedia,
         same(viewer),
       );
     },
@@ -495,7 +494,7 @@ void main() {
             room: _roomA(),
             selfUsername: 'court',
             onSend: (_, _) {},
-            onReact: (_, _) {},
+            onReact: (_, _, _) {},
             onDelete: (id) => deletedId = id,
           ),
         ),
@@ -548,7 +547,7 @@ void main() {
             room: _roomA(),
             selfUsername: 'court',
             onSend: (_, _) {},
-            onReact: (_, _) {},
+            onReact: (_, _, _) {},
             onDelete: (id) => unsentId = id,
             onCancelSend: (id) => cancelledClientId = id,
           ),
@@ -594,7 +593,7 @@ void main() {
               room: _roomA(),
               selfUsername: 'court',
               onSend: (_, _) {},
-              onReact: (_, _) {},
+              onReact: (_, _, _) {},
               onDelete: onDelete ?? (_) {},
               onCancelSend: (_) {},
               onDeleteForMe: onDeleteForMe ?? (_) {},
@@ -797,7 +796,7 @@ void main() {
             room: _roomA(),
             selfUsername: 'court',
             onSend: (_, _) {},
-            onReact: (_, _) {},
+            onReact: (_, _, _) {},
             onDelete: (_) {},
             onEdit: (id, text) {
               editedId = id;
@@ -867,7 +866,7 @@ void main() {
             room: _roomA(),
             selfUsername: 'court',
             onSend: (_, _) {},
-            onReact: (_, _) {},
+            onReact: (_, _, _) {},
             onDelete: (_) {},
             onEdit: (id, _) => editedId = id,
           ),
@@ -954,7 +953,7 @@ void main() {
             room: _roomA(),
             selfUsername: 'court',
             onSend: (_, _) {},
-            onReact: (_, _) {},
+            onReact: (_, _, _) {},
             onDelete: (_) {},
             onEdit: (_, _) {},
           ),
@@ -1001,7 +1000,7 @@ void main() {
             room: _roomA(),
             selfUsername: 'court',
             onSend: (_, _) {},
-            onReact: (_, _) {},
+            onReact: (_, _, _) {},
             onDelete: (_) {},
           ),
         ),

@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../attachment/attachment_descriptor.dart';
 import '../calling/call_controller.dart';
 import '../channel/channel_picture.dart';
 import '../channel/channel_picture_provider.dart';
@@ -42,7 +41,7 @@ class ChatInfoPage extends ConsumerWidget {
     required this.selfUsername,
     this.onRename,
     this.onChannelPicture,
-    this.onOpenAttachment,
+    this.onOpenMedia,
     this.onDeleteChannel,
   });
 
@@ -65,7 +64,7 @@ class ChatInfoPage extends ConsumerWidget {
 
   /// Opens a shared photo or video in the chat's viewer (the conversation's
   /// own callback, passed through). Null leaves the thumbnails display-only.
-  final void Function(AttachmentDescriptor descriptor)? onOpenAttachment;
+  final OpenMediaCallback? onOpenMedia;
 
   /// Pops [ChatInfoResult.searchInChat] from the Search tile, so the chat
   /// beneath enters search mode; pops null on a plain back.
@@ -74,7 +73,7 @@ class ChatInfoPage extends ConsumerWidget {
     required String selfUsername,
     void Function(String newName)? onRename,
     Future<void> Function(ChannelPictureChoice choice)? onChannelPicture,
-    void Function(AttachmentDescriptor descriptor)? onOpenAttachment,
+    OpenMediaCallback? onOpenMedia,
     Future<DeleteChannelOutcome> Function()? onDeleteChannel,
   }) => MaterialPageRoute<ChatInfoResult>(
     builder: (_) => ChatInfoPage(
@@ -82,7 +81,7 @@ class ChatInfoPage extends ConsumerWidget {
       selfUsername: selfUsername,
       onRename: onRename,
       onChannelPicture: onChannelPicture,
-      onOpenAttachment: onOpenAttachment,
+      onOpenMedia: onOpenMedia,
       onDeleteChannel: onDeleteChannel,
     ),
   );
@@ -159,7 +158,7 @@ class ChatInfoPage extends ConsumerWidget {
       SharedMediaPage.route(
         room: room,
         initialTab: tab,
-        onOpenAttachment: onOpenAttachment,
+        onOpenMedia: onOpenMedia,
       ),
     );
     final strip = shared.media.take(4).toList();
@@ -193,10 +192,12 @@ class ChatInfoPage extends ConsumerWidget {
                                   child: SharedMediaTile(
                                     key: sharedTileKey(strip[i]),
                                     descriptor: strip[i].item,
-                                    onTap: onOpenAttachment == null
+                                    onTap: onOpenMedia == null
                                         ? null
-                                        : () =>
-                                              onOpenAttachment!(strip[i].item),
+                                        : () => onOpenMedia!(
+                                            strip[i].msg,
+                                            strip[i].index,
+                                          ),
                                   ),
                                 )
                               : const SizedBox.shrink(),

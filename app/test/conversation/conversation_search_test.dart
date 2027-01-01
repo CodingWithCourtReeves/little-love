@@ -156,7 +156,7 @@ void main() {
                     room: _room(),
                     selfUsername: 'me',
                     onSend: (_, _) {},
-                    onReact: (_, _) {},
+                    onReact: (_, _, _) {},
                   ),
                 ),
               ),

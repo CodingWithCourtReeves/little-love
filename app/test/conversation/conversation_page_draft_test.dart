@@ -111,7 +111,7 @@ void main() {
             room: _room(),
             selfUsername: 'me',
             onSend: onSend ?? (_, _) {},
-            onReact: (_, _) {},
+            onReact: (_, _, _) {},
             onEdit: onEdit ?? (_, _) {},
             onPickMedia: () async => pick,
             onSendMedia: (items, caption, _) async {

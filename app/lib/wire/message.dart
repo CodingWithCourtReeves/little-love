@@ -77,14 +77,17 @@ class Msg {
   static String reactionKey(String username, int photo) =>
       photo == 0 ? username : '$username#$photo';
 
+  /// The username and photo in a [reactionKey].
+  static (String, int) parseReactionKey(String key) => switch (key.split('#')) {
+    [final who, final photo, ...] => (who, int.tryParse(photo) ?? -1),
+    _ => (key, 0),
+  };
+
   /// Username to emoji for the reactions on photo [photo] (0 for any message
   /// that isn't a group).
   Map<String, String> reactionsOn(int photo) => {
     for (final MapEntry(:key, :value) in reactions.entries)
-      if (key.split('#') case [
-        final who,
-        ...final rest,
-      ] when (rest.isEmpty ? 0 : int.tryParse(rest.first)) == photo)
+      if (parseReactionKey(key) case (final who, final on) when on == photo)
         who: value,
   };
 

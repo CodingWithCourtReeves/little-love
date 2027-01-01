@@ -71,7 +71,7 @@ Future<void> _pump(
           room: _room(),
           selfUsername: 'me',
           onSend: (_, _) {},
-          onReact: (_, _) {},
+          onReact: (_, _, _) {},
           onRetry: onRetry,
         ),
       ),

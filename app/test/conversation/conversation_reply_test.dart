@@ -63,7 +63,7 @@ Widget _app(ProviderContainer container, {SendCallback? onSend}) =>
           room: _roomA(),
           selfUsername: 'court',
           onSend: onSend ?? (_, _) {},
-          onReact: (_, _) {},
+          onReact: (_, _, _) {},
         ),
       ),
     );

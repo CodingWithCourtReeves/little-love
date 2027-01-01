@@ -149,15 +149,17 @@ class AttachmentDescriptor {
   }
 }
 
-/// "7 photos", "2 videos", or "3 items" when a group mixes them.
-String mediaCountLabel(List<AttachmentDescriptor> items) {
+/// "7 photos", "2 videos", or "3 items" when a group mixes them. [title]
+/// capitalizes it for a heading.
+String mediaCountLabel(List<AttachmentDescriptor> items, {bool title = false}) {
   final videos = items.where((d) => d.isVideo).length;
   final noun = videos == 0
       ? 'photo'
       : videos == items.length
       ? 'video'
       : 'item';
-  return '${items.length} $noun${items.length == 1 ? '' : 's'}';
+  final word = title ? noun[0].toUpperCase() + noun.substring(1) : noun;
+  return '${items.length} $word${items.length == 1 ? '' : 's'}';
 }
 
 /// Encrypt a thumbnail JPEG into a self-contained wire string:
