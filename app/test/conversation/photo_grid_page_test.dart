@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -52,7 +53,7 @@ typedef _Calls = ({
 Future<(ProviderContainer, _Calls)> _open(
   WidgetTester tester,
   Msg m, {
-  void Function(AttachmentDescriptor)? onSave,
+  FutureOr<void> Function(AttachmentDescriptor)? onSave,
 }) async {
   tester.view
     ..physicalSize = const Size(402, 874)
@@ -68,7 +69,7 @@ Future<(ProviderContainer, _Calls)> _open(
   final c = ProviderContainer(
     overrides: [
       mediaSaverProvider.overrideWithValue((d) async {
-        onSave?.call(d);
+        await onSave?.call(d);
         calls.saved.add(d.blobKey);
       }),
     ],
@@ -207,6 +208,25 @@ void main() {
     await tester.tap(find.text('Save all'));
     await tester.pump();
     await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(calls.saved, [for (var i = 0; i < 5; i++) 'blob-$i']);
+  });
+
+  testWidgets('leaving during a save of them all still saves every one', (
+    tester,
+  ) async {
+    final gate = Completer<void>();
+    final (_, calls) = await _open(
+      tester,
+      _group(),
+      onSave: (d) => d.blobKey == 'blob-1' ? gate.future : null,
+    );
+    await tester.tap(find.text('Save all'));
+    await tester.pump();
+    Navigator.of(tester.element(_cell(0))).pop();
+    await tester.pumpAndSettle();
+    expect(_cell(0), findsNothing);
+    gate.complete();
     await tester.pumpAndSettle();
     expect(calls.saved, [for (var i = 0; i < 5; i++) 'blob-$i']);
   });

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -97,7 +98,7 @@ Future<(ProviderContainer, _Calls)> _open(
   WidgetTester tester,
   Msg m, {
   List<String>? saved,
-  void Function(AttachmentDescriptor)? onSave,
+  FutureOr<void> Function(AttachmentDescriptor)? onSave,
 }) async {
   // A phone's shape: three tall photos don't fit the default 800x600.
   tester.view
@@ -117,7 +118,7 @@ Future<(ProviderContainer, _Calls)> _open(
       hermeticReadStateStore(),
       connectionUpProvider.overrideWithValue(true),
       mediaSaverProvider.overrideWithValue((d) async {
-        onSave?.call(d);
+        await onSave?.call(d);
         saved?.add(d.blobKey);
       }),
     ],
@@ -257,6 +258,33 @@ void main() {
     expect(saved, hasLength(6), reason: 'all saved: a new save starts over');
     await tester.pump(const Duration(seconds: 3));
     await _settle(tester);
+  });
+
+  testWidgets('leaving the chat during a save still saves the whole group', (
+    tester,
+  ) async {
+    final saved = <String>[];
+    final gate = Completer<void>();
+    await _open(
+      tester,
+      _group(3, caption: 'the lake'),
+      saved: saved,
+      onSave: (d) => d.blobKey == 'blob-0' ? gate.future : null,
+    );
+    await tester.longPress(find.text('the lake'));
+    await _settle(tester);
+    await tester.tap(find.text('Save 3 photos'));
+    await tester.pump();
+    unawaited(
+      Navigator.of(tester.element(find.text('the lake'))).pushReplacement(
+        MaterialPageRoute<void>(builder: (_) => const SizedBox()),
+      ),
+    );
+    await _settle(tester);
+    expect(find.text('the lake'), findsNothing);
+    gate.complete();
+    await _settle(tester);
+    expect(saved, ['blob-0', 'blob-1', 'blob-2']);
   });
 
   testWidgets('a photo that finishes uploading while its menu is open saves '

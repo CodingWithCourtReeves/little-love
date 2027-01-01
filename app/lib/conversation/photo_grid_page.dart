@@ -94,16 +94,17 @@ class _PhotoGridPageState extends ConsumerState<PhotoGridPage> {
   /// trying again doesn't save the first ones twice.
   Future<void> _save(List<int> which) async {
     setState(() => _saving = true);
+    // Not `ref`: the save carries on when this page is closed.
+    final container = ProviderScope.containerOf(context, listen: false);
+    final PhotoGridPage(:msg, :roomId) = widget;
     final saved = await saveMedia(
       context,
       ref.read(mediaSaverProvider),
       which.length,
-      (n) => mounted
-          ? widget.msg
-                .liveIn(ref.read(messageStoreProvider(widget.roomId)))
-                ?.media
-                .elementAtOrNull(which[n])
-          : null,
+      (n) => msg
+          .liveIn(container.read(messageStoreProvider(roomId)))
+          ?.media
+          .elementAtOrNull(which[n]),
     );
     if (!mounted) return;
     setState(() {

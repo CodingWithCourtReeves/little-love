@@ -1441,9 +1441,6 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     }
   }
 
-  /// Long-press a bubble → floating context menu anchored at the press: a
-  /// quick-reaction bar (when reactions are enabled) plus Copy/Delete actions.
-  ///
   /// How many photos of a group are saved already, for groups whose save
   /// stopped partway (keyed `clientMsgId ?? id`). Saving again carries on there.
   final Map<String, int> _savedOfGroup = {};
@@ -1453,16 +1450,17 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     final key = m.clientMsgId ?? m.id;
     final start = photo ?? _savedOfGroup[key] ?? 0;
     final count = photo == null ? m.media.length - start : 1;
+    // Not `ref`: the save carries on when this chat is closed.
+    final container = ProviderScope.containerOf(context, listen: false);
+    final roomId = widget.roomId;
     final saved = await saveMedia(
       context,
       ref.read(mediaSaverProvider),
       count,
-      (n) => mounted
-          ? m
-                .liveIn(ref.read(messageStoreProvider(widget.roomId)))
-                ?.media
-                .elementAtOrNull(start + n)
-          : null,
+      (n) => m
+          .liveIn(container.read(messageStoreProvider(roomId)))
+          ?.media
+          .elementAtOrNull(start + n),
     );
     if (photo != null) return;
     if (saved == count) {
@@ -1472,6 +1470,9 @@ class _ConversationPageState extends ConsumerState<ConversationPage>
     }
   }
 
+  /// Long-press a bubble → floating context menu anchored at the press: a
+  /// quick-reaction bar (when reactions are enabled) plus Copy/Delete actions.
+  ///
   /// [photo] is the one pressed in a group; [whole] means the group itself was
   /// (its caption).
   void _showReactionBar(
