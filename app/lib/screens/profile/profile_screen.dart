@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:path_provider/path_provider.dart';
 
 import '../../app_lock/app_lock_settings.dart';
 import '../../attachment/attachment_descriptor.dart';
@@ -16,6 +15,7 @@ import '../../identity/providers.dart';
 import '../../identity/sign_out.dart';
 import '../../inbox/inbox_state.dart';
 import '../../profile/avatar.dart';
+import '../../profile/own_photo.dart';
 import '../../profile/profile_publish_cache.dart';
 import '../../profile/profile_service.dart';
 import '../../theme/app_palette.dart';
@@ -245,10 +245,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     try {
       final raw = await picked.readAsBytes();
       final squared = squareJpeg(raw);
-      final dir = await getApplicationDocumentsDirectory();
-      final path =
-          '${dir.path}/avatar_${DateTime.now().millisecondsSinceEpoch}.jpg';
-      await File(path).writeAsBytes(squared, flush: true);
+      final file = await newOwnPhotoFile();
+      final path = file.path;
+      await file.writeAsBytes(squared, flush: true);
       // Drop the previous avatar file so they don't accumulate.
       final old = account.avatarPath;
       if (old != null && old != path) {
@@ -357,8 +356,11 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     setState(() => _signingOut = true);
     try {
       await signOut(ref);
-    } finally {
+    } catch (_) {
+      // Only then: after a sign-out the screen is on its way out, and still must
+      // not save anything.
       if (mounted) setState(() => _signingOut = false);
+      rethrow;
     }
     // Leave the (now identity-less) profile screen, and anything opened over it,
     // so AuthGate's signup screen, rebuilt underneath, is revealed.

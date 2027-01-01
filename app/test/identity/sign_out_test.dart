@@ -17,6 +17,7 @@ import 'package:littlelove/conversation/room_hydration_state.dart';
 import 'package:littlelove/conversation/room_message_router.dart';
 import 'package:littlelove/attachment/attachment_download.dart';
 import 'package:littlelove/attachment/media_uploader.dart';
+import 'package:littlelove/profile/own_photo.dart';
 import 'package:littlelove/profile/profile_publish_cache.dart';
 import 'package:littlelove/conversation/message_db.dart';
 import 'package:littlelove/conversation/staged_media_store.dart';
@@ -246,6 +247,7 @@ void main() {
     // Real file I/O never completes in the testWidgets fake-async zone.
     if (!realMediaWipe)
       attachmentCacheWipeProvider.overrideWithValue(() async {}),
+    ownPhotoWipeProvider.overrideWithValue(() async {}),
     if (!realPush) pushUnregisterProvider.overrideWithValue(() async {}),
     keystoreProvider.overrideWithValue(InMemoryKeystore()),
     accountLocalStoreProvider.overrideWithValue(_NoopAccountStore()),
@@ -553,33 +555,14 @@ void main() {
   });
 
   testWidgets('sign-out deletes my own profile photo', (t) async {
-    final tmp = Directory.systemTemp.createTempSync('signout_avatar');
-    addTearDown(() => tmp.deleteSync(recursive: true));
-    final photo = File('${tmp.path}/avatar_1.jpg')..writeAsStringSync('me');
+    var wiped = false;
     final ref = await _mountRef(t, [
       ...baseOverrides(_GatedOutbox(Future<void>.value()), _FakeMessageDb()),
-      accountProvider.overrideWith(
-        (_) async => LocalAccount(
-          username: 'court',
-          ed25519PubBase64: '',
-          x25519PubBase64: '',
-          createdAt: DateTime.utc(2026),
-          avatarPath: photo.path,
-        ),
-      ),
+      ownPhotoWipeProvider.overrideWithValue(() async => wiped = true),
     ]);
-    await ref.read(accountProvider.future);
-
-    var done = false;
-    final out = signOut(ref).then((_) => done = true);
-    for (var i = 0; i < 200 && !done; i++) {
-      await t.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 10)),
-      );
-      await t.pump();
-    }
-    await out;
-    expect(photo.existsSync(), isFalse);
+    await signOut(ref);
+    await t.pumpAndSettle();
+    expect(wiped, isTrue);
   });
 
   /// Sign out with a running message router; what happened, in order.

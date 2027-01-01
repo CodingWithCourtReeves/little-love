@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../app_lock/app_lock_settings.dart';
@@ -19,6 +17,7 @@ import '../inbox/read_report.dart';
 import '../inbox/read_state_provider.dart';
 import '../inbox/server_unread.dart';
 import '../outbox/outbox_store.dart';
+import '../profile/own_photo.dart';
 import '../profile/profile_publish_cache.dart';
 import '../profile/profile_store.dart';
 import '../push/push_registration.dart';
@@ -81,8 +80,7 @@ Future<void> _signOut(
   ProviderContainer container, {
   required void Function() onKeyGone,
 }) async {
-  final account = container.read(accountProvider).valueOrNull;
-  final username = account?.username;
+  final username = container.read(accountProvider).valueOrNull?.username;
 
   // While the connection is still up.
   await container.read(pushUnregisterProvider)();
@@ -126,11 +124,8 @@ Future<void> _signOut(
     await container.read(keystoreProvider).delete('llove.master.$username');
   }
   onKeyGone();
-  // My own profile photo, kept outside the media cache.
-  final avatarPath = account?.avatarPath;
-  if (avatarPath != null) {
-    await File(avatarPath).delete().then<void>((_) {}).catchError((_) {});
-  }
+  // My own profile photo, kept outside the media cache. Best-effort.
+  await container.read(ownPhotoWipeProvider)().catchError((_) {});
   await container.read(accountLocalStoreProvider).delete();
   // Best-effort: these are only times a chat was last read, and stopping here
   // would leave this account's state in memory for the next one.
