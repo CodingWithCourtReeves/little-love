@@ -10,7 +10,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-TMP="$(cd "$(mktemp -d)" && pwd -P)"
+TMP="$(mktemp -d)" # its own line: cleanup must never run on the current folder
+TMP="$(cd "$TMP" && pwd -P)"
 pids=""
 cleanup() {
   # shellcheck disable=SC2086
@@ -77,18 +78,21 @@ while read -r k name p r dir; do
   [[ "$k" == "$kind" ]] || continue
   [[ -z "$project" || "$p" == "$project" ]] || continue
   [[ -z "$running" || "$r" == running ]] || continue
-  case "$format" in N) echo "$name" ;; "P D") echo "$p $dir" ;; "P N") echo "$p $name" ;; *) exit 9 ;; esac
+  case "$format" in N) echo "$name" ;; D) echo "$dir" ;; "P D") echo "$p $dir" ;; "P N") echo "$p $name" ;; *) exit 9 ;; esac
 done < "$STATE"
 D
 cat > "$TMP/bin/xcrun" <<'D'
 #!/usr/bin/env bash
 echo "$*" >> "$LOG"
+if [[ "$*" == "simctl list"* ]]; then echo "${STUCK_SIM:-}"; fi
 D
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH"
 
+NOTED="$REPO/.git/dev-projects"
 reset() {
   : > "$LOG"
+  rm -f "$NOTED"
   cat > "$STATE" <<S
 container c-repo repo running $REPO
 volume repo_pgdata repo - -
@@ -110,6 +114,9 @@ volume maybe_pgdata maybe - -
 volume maybe_miniodata maybe - -
 container c-shop shop - $TMP/shop
 volume shop_pgdata shop - -
+container c-web web - $REPO/trees/web
+container c-web2 web - $TMP/web
+volume web_pgdata web - -
 S
 }
 left() { cut -d' ' -f2 "$STATE" | tr '\n' ' ' | sed 's/ $//'; }
@@ -149,6 +156,11 @@ expect "$(alive $mine)" no "stops its own api server"
 expect "$(alive $theirs)" yes "leaves another checkout's api server alone"
 expect "$(alive $other)" yes "leaves other programs in its folder alone"
 expect "$(grep -c '^simctl shutdown SIM-' "$LOG")" 2 "shuts down the simulators it booted"
+echo SIM-3 > "$KEPT/.dev/booted-sims"
+status=0
+STUCK_SIM=SIM-3 "$KEPT/scripts/dev-down.sh" >/dev/null 2>&1 || status=$?
+expect "$status $(cat "$KEPT/.dev/booted-sims")" "1 SIM-3" "says so when one stays on, and remembers it"
+"$KEPT/scripts/dev-down.sh" >/dev/null
 : > "$LOG"
 "$KEPT/scripts/dev-down.sh" >/dev/null
 expect "$(grep -c simctl "$LOG" || true)" 0 "doesn't shut them down twice"
@@ -159,11 +171,31 @@ sleep 0.5
 refuses 1 "says so when Docker doesn't answer" env FAIL_ON='*' "$KEPT/scripts/dev-down.sh"
 expect "$(alive $mine)" no "still stops the api server then"
 
+# clash: another app's containers have this worktree's name too.
+clash() { reset; echo "container c-app kept running $TMP/kept" >> "$STATE"; }
+for option in "" --wipe; do
+  clash
+  before="$(left)" status=0
+  # shellcheck disable=SC2086
+  "$KEPT/scripts/dev-down.sh" $option >/dev/null 2>&1 || status=$?
+  expect "$status $(left)" "1 $before" "leaves another app's containers of the same name alone (${option:-stop})"
+done
+
 echo "--wipe"
 reset
 "$KEPT/scripts/dev-down.sh" --wipe >/dev/null
 expect "$(left)" "${all/c-kept n-kept kept_pgdata kept_miniodata kept-api /}" \
   "removes its data and image as well, and no more"
+reset
+"$KEPT/scripts/dev-down.sh" >/dev/null
+"$KEPT/scripts/dev-down.sh" --wipe >/dev/null
+expect "$(left)" "${all/c-kept n-kept kept_pgdata kept_miniodata kept-api /}" "works after an earlier stop"
+expect "$(cat "$NOTED")" "" "forgets the project then"
+refuses 1 "refuses data it can't prove is its own" "$REPO/trees/Kept-2/scripts/dev-down.sh" --wipe
+reset
+echo "volume kept_other kept - -" >> "$STATE"
+"$KEPT/scripts/dev-down.sh" --wipe >/dev/null
+expect "$(grep -c kept_other "$STATE")" 1 "leaves a volume this repo doesn't make"
 refuses 1 "refuses the main checkout" down --wipe
 cd "$KEPT"
 refuses 1 "goes by where the script is, not the current folder" "$REPO/scripts/dev-down.sh" --wipe
@@ -175,16 +207,18 @@ git -C "$REPO" worktree remove "$TMP/more/Kept"
 echo "--gone"
 reset
 expect "$(down --gone | tr '\n' '|')" \
-  "deleted|old|busy (still running)|Only stored data is left of these, so they may be another app's. This script won't delete them:|  maybe|" \
+  "deleted|old|busy (still running)|A worktree that was renamed shows up here under its old name, so check before deleting.|These may be another app's, so this script won't delete them:|  web|  maybe|" \
   "lists what deleted worktrees left, and what it can't be sure of"
 expect "$(left)" "$all" "removes nothing"
+echo maybe > "$NOTED"
+expect "$(down --gone | sed -n 4p)" maybe "knows a project dev-down.sh stopped before its worktree was deleted"
 
 echo "--delete"
 reset
 down --delete deleted old >/dev/null
 rest="${all/c-del n-del deleted_pgdata c-old old_miniodata old_pgdata /}"
 expect "$(left)" "$rest" "removes only what was named"
-for name in kept repo busy maybe shop ""; do
+for name in kept repo busy maybe shop web ""; do
   refuses 1 "refuses '$name', and what was named with it" down --delete old "$name"
 done
 refuses 2 "needs a name" down --delete
@@ -195,6 +229,42 @@ done
 mv "$REPO/.git" "$REPO/.git-away"
 refuses 1 "stops when git can't list the worktrees" down --delete old
 mv "$REPO/.git-away" "$REPO/.git"
+
+echo "finding programs and simulators"
+# shellcheck source=../dev-lib.sh
+source "$ROOT/scripts/dev-lib.sh"
+# programs <kinds>: the folders dev_processes gives for a made-up set of programs.
+programs() {
+  (
+    ps() {
+      case "$*" in
+        *comm=*) printf '%s\n' "1 /x/littlelove-api" "2 cargo" "3 cargo" "4 /x/ngrok" "5 ngrok" "6 /x/dart" "7 zsh" ;;
+        *" 2") echo "cargo run -p littlelove-api" ;;
+        *" 3") echo "cargo test" ;;
+        *" 4") echo "ngrok start llove-api llove-minio" ;;
+        *" 5") echo "ngrok http 80" ;;
+        *" 6") echo "dart /x/flutter_tools.snapshot run -d x" ;;
+      esac
+    }
+    lsof() { echo "n/folder"; }
+    dev_processes "$@" | tr '\n' ' '
+  )
+}
+expect "$(programs api)" "1 /folder 2 /folder " "finds the api server and its cargo"
+expect "$(programs tunnels)" "4 /folder " "finds this repo's tunnels, and no others"
+expect "$(programs api tunnels flutter)" "1 /folder 2 /folder 4 /folder 6 /folder " "finds all three kinds"
+echo SIM-9 > "$KEPT/.dev/booted-sims"
+expect "$(simulator_user "$REPO" SIM-9)" "$KEPT" "knows which worktree has a simulator"
+expect "$(simulator_user "$KEPT" SIM-9)" "" "doesn't count a worktree's own"
+
+echo "with_limit"
+# Docker ignores the alarm signal, so this does too.
+start=$SECONDS status=0
+with_limit 1 bash -c 'trap "" ALRM; sleep 20 & wait; sleep 20' 2>/dev/null || status=$?
+expect "$status $((SECONDS - start < 10))" "124 1" "kills a command that ignores the alarm"
+status=0
+with_limit 5 bash -c 'exit 3' || status=$?
+expect "$status" 3 "passes on the command's own result"
 
 echo "how busy the Mac is"
 # busy <free %> <pressure level> <load> [<a running program>]: what mac_too_busy says.

@@ -8,13 +8,17 @@
 #   scripts/dev-down.sh --gone               list what deleted worktrees left in Docker
 #   scripts/dev-down.sh --delete <name>...   remove those, by the names --gone lists
 #
+# A project in Docker is named after its folder alone, so another app in a folder of the same
+# name shares the name. Each command checks which folder the containers came from first, and
+# notes the projects it stopped in .git/dev-projects, to know them once the containers are gone.
+#
 # --wipe and --delete are permanent. A dev database can hold the test phones' accounts, and
 # losing it means signing up and pairing them again. --wipe refuses the main checkout.
 
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # shellcheck source=scripts/dev-lib.sh
 source "$ROOT/scripts/dev-lib.sh"
 LABEL=com.docker.compose.project
@@ -34,6 +38,27 @@ has_line() { [[ "$NL$1$NL" == *"$NL$2$NL"* ]]; }
 
 git_folder() { (cd "$ROOT" && cd "$(git rev-parse "$1")" && pwd -P); }
 
+# The projects this repo has stopped, noted while their containers still proved whose they were.
+noted() { [[ -f "$NOTED" ]] && grep -qxF "$1" "$NOTED"; }
+note() { if ! noted "$1"; then echo "$1" >> "$NOTED"; fi; }
+forget() {
+  if ! noted "$1"; then return 0; fi
+  grep -vxF "$1" "$NOTED" > "$NOTED.new" || true
+  mv "$NOTED.new" "$NOTED"
+}
+
+# Fails if project $1 has a container that wasn't made from this checkout.
+check_ours() {
+  local dirs dir
+  dirs="$(docker ps -a --filter "label=$LABEL=$1" --format "{{.Label \"$LABEL.working_dir\"}}")" || return 1
+  if [[ -z "$dirs" ]]; then return 0; fi
+  while IFS= read -r dir; do
+    if [[ "$dir" == "$ROOT" || (-d "$dir" && "$(cd "$dir" && pwd -P)" == "$ROOT") ]]; then continue; fi
+    echo "Docker also has containers named $1 from ${dir:-an unknown folder}. Left them all alone." >&2
+    return 1
+  done <<<"$dirs"
+}
+
 # The project of every checkout whose folder exists, one per line.
 live_projects() {
   local worktrees line path mine all="" IFS=$'\n'
@@ -50,12 +75,12 @@ live_projects() {
   printf '%s' "$all"
 }
 
-# What deleted worktrees left, one "<kind> <project>" per line. Projects have no common prefix
-# here, so only a container made from this repo's folder proves that one is little-love's:
-#   ours    has such a container, and that folder is gone
-#   unsure  only volumes are left, named the way this repo and other apps on this Mac name them
+# What deleted worktrees left, one "<kind> <project>" per line:
+#   ours    every container came from a folder of this repo that is gone, or there are none left
+#           and dev-down.sh noted the project when it removed them
+#   unsure  it may be another app's: only volumes are left, or another folder uses the name too
 leftovers() {
-  local main live containers volumes line project dir seen="" IFS=$'\n'
+  local main live containers volumes line project dir mixed="" seen="" IFS=$'\n'
   main="$(git_folder --git-common-dir)" || return 1
   main="${main%/.git}"
   live="$(live_projects)" || return 1
@@ -66,32 +91,38 @@ leftovers() {
   set -f
   for line in $containers; do
     project="${line%% *}" dir="${line#* }"
-    if has_line "$live$NL$seen" "$project" || [[ -d "$dir" ]]; then continue; fi
-    if [[ "$dir" != "$main/"* ]]; then continue; fi
+    if [[ -d "$dir" || "$dir" != "$main/"* ]]; then mixed+="$project$NL"; fi
+  done
+  for line in $containers; do
+    project="${line%% *}" dir="${line#* }"
+    if has_line "$live$NL$seen" "$project" || [[ -d "$dir" || "$dir" != "$main/"* ]]; then continue; fi
     seen+="$project$NL"
-    echo "ours $project"
+    if has_line "$mixed" "$project"; then echo "unsure $project"; else echo "ours $project"; fi
   done
   for line in $volumes; do
     project="${line%% *}"
     case "${line#* }" in "${project}_pgdata" | "${project}_miniodata") ;; *) continue ;; esac
     if has_line "$live$NL$seen" "$project" || has_container "$containers" "$project"; then continue; fi
     seen+="$project$NL"
-    echo "unsure $project"
+    if noted "$project"; then echo "ours $project"; else echo "unsure $project"; fi
   done
 }
 has_container() { [[ "$NL$1" == *"$NL$2 "* ]]; }
 
-# Removes project $1's containers, networks, volumes and api image. Any further arguments go to
+# Removes project $1's containers, networks, two volumes and api image. Any further arguments go to
 # `docker rm`: without -f, Docker refuses a container that is running.
 remove() {
   local project="$1" containers networks volumes images
   shift
+  note "$project" # so a run that fails halfway can be finished
   containers="$(docker ps -aq --filter "label=$LABEL=$project")"
   networks="$(docker network ls --filter "label=$LABEL=$project" --format '{{.Name}}')"
-  volumes="$(docker volume ls --filter "label=$LABEL=$project" --format '{{.Name}}')"
+  volumes="$(docker volume ls --filter "label=$LABEL=$project" --format '{{.Name}}' |
+    grep -xE "${project}_(pgdata|miniodata)" || true)"
   images="$(docker image ls -q "$project-api")"
   if [[ -z "$containers$networks$volumes$images" ]]; then
     echo "Nothing in Docker to remove for $project."
+    forget "$project"
     return
   fi
   # Docker's ids and names have no spaces, so each splits into one argument.
@@ -102,6 +133,7 @@ remove() {
     if [[ -n "$volumes" ]]; then docker volume rm $volumes >/dev/null; fi
     if [[ -n "$images" ]]; then docker image rm "$project-api" >/dev/null; fi
   }
+  forget "$project"
   echo "Removed $project."
 }
 
@@ -111,9 +143,9 @@ need_docker() {
   exit 1
 }
 
-# Fails unless this is a worktree whose database no other worktree shares.
+# Fails unless this is a worktree, and the data under its name is its own.
 check_wipe() {
-  local project live line sharing=0
+  local project live line containers volumes sharing=0
   if [[ "$(git_folder --git-dir)" == "$(git_folder --git-common-dir)" ]]; then
     echo "$ROOT is the main checkout, so its database is kept. Nothing was stopped or removed." >&2
     exit 1
@@ -127,17 +159,28 @@ check_wipe() {
     echo "Another worktree uses $project too. Nothing was stopped or removed." >&2
     exit 1
   fi
+  need_docker removed
+  check_ours "$project"
+  containers="$(docker ps -aq --filter "label=$LABEL=$project")"
+  volumes="$(docker volume ls --filter "label=$LABEL=$project" --format '{{.Name}}')"
+  if [[ -z "$containers" && -n "$volumes" ]] && ! noted "$project"; then
+    echo "Can't tell whether the data named $project is this worktree's. Nothing was removed." >&2
+    echo "If it is, start it once with scripts/dev-up.sh, then run this again." >&2
+    exit 1
+  fi
 }
 
 stop() {
   local project containers
-  stop_own_processes "$ROOT"
+  stop_own_processes "$ROOT" api tunnels flutter
   stop_own_simulators "$ROOT"
-  echo "Stopped this checkout's api server, tunnels and simulators."
+  echo "Stopped this checkout's api server, tunnels, flutter run and simulators."
   need_docker stopped
   project="$(project_of "$ROOT")"
+  check_ours "$project"
   containers="$(docker ps -aq --filter "label=$LABEL=$project")"
   if [[ -n "$containers" ]]; then
+    note "$project"
     (cd "$ROOT" && COMPOSE_PROJECT_NAME="$project" docker compose -f docker-compose.yml \
       -f docker-compose.minio.yml down --remove-orphans)
   fi
@@ -148,6 +191,8 @@ usage() {
   echo "Usage: scripts/dev-down.sh [--wipe | --gone | --delete <name>...]" >&2
   exit 2
 }
+
+NOTED="$(git_folder --git-common-dir)/dev-projects"
 
 if [[ $# -eq 0 ]]; then
   stop
@@ -168,9 +213,13 @@ elif [[ "$1" == --gone && $# -eq 1 ]]; then
       echo "$name"
     fi
   done
-  if [[ -z "$ours" ]]; then echo "Nothing left behind."; fi
+  if [[ -n "$ours" ]]; then
+    echo "A worktree that was renamed shows up here under its old name, so check before deleting."
+  else
+    echo "Nothing left behind."
+  fi
   if [[ -n "$unsure" ]]; then
-    echo "Only stored data is left of these, so they may be another app's. This script won't delete them:"
+    echo "These may be another app's, so this script won't delete them:"
     echo "  ${unsure//$NL/$NL  }"
   fi
 elif [[ "$1" == --delete && $# -gt 1 ]]; then

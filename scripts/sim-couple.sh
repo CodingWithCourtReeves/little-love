@@ -18,6 +18,9 @@
 # each build and boot it checks the memory, the load and CI, and waits up to WAIT_MINUTES
 # (10) for room. It never touches another worktree's server or containers.
 #
+# The couple lives in a database of its own, littlelove_sim. Seeding gives the accounts
+# "court" and "kaitlyn" the fixture's keys, which would lock out a phone signed in as either.
+#
 # Calling/video/push don't work on the simulator; this is for text chat and photos. The seed
 # tool is gated behind the `dev-seed` cargo feature and refuses non-localhost DBs,
 # so nothing here is reachable in production.
@@ -40,17 +43,25 @@ FIXTURE="$ROOT_DIR/scripts/dev-couple.json"
 COURT_SIM="${COURT_SIM:-iPhone 17}"
 KAITLYN_SIM="${KAITLYN_SIM:-iPhone 17 Pro}"
 SERVER_URL="http://127.0.0.1:${API_PORT}"
+DATABASE_URL="${DATABASE_URL%/*}/littlelove_sim"
 # 9000/9001 belong to dev-phones.sh, whose tunnel always points there. A port per worktree
 # lets this run beside another worktree's stack.
 export MINIO_PORT=$((API_PORT - 7707 + 9100))
 export MINIO_CONSOLE_PORT=$((API_PORT - 7707 + 9200))
 
+# With the tunnels up, this checkout's api server is the phones' server.
+serving_phones() { [[ -n "$(own_processes "$ROOT_DIR" tunnels)" ]]; }
+
 ONLY=""
 case "${1:-}" in
   "") ;;
   down)
-    stop_own_processes "$ROOT_DIR"
     stop_own_simulators "$ROOT_DIR"
+    if serving_phones; then
+      echo "▶ stopped the simulators this script booted; left the api, which is serving the phones"
+      exit 0
+    fi
+    stop_own_processes "$ROOT_DIR" api
     echo "▶ stopped the api and the simulators this script booted"
     echo "  (postgres + minio left running; ./scripts/dev-down.sh stops them too)"
     exit 0
@@ -111,11 +122,37 @@ if ! docker_answers; then
   exit 1
 fi
 
+if serving_phones; then
+  echo "✗ This checkout is serving the phones. Run this from another worktree, or stop that" >&2
+  echo "  first with ./scripts/dev-phones.sh down, if nobody is using it." >&2
+  exit 1
+fi
+for side in court kaitlyn; do
+  if [[ -n "$ONLY" && "$ONLY" != "$side" ]]; then continue; fi
+  udid="$COURT_UDID"
+  if [[ "$side" == kaitlyn ]]; then udid="$KAITLYN_UDID"; fi
+  user="$(simulator_user "$ROOT_DIR" "$udid")"
+  if [[ -n "$user" ]] && booted "$udid"; then
+    echo "✗ $user is using $side's simulator." >&2
+    echo "  Pick others with COURT_SIM and KAITLYN_SIM, or run ./scripts/dev-down.sh there." >&2
+    exit 1
+  fi
+done
+
 # An api left running by a prior run holds API_PORT.
-stop_own_processes "$ROOT_DIR"
+stop_own_processes "$ROOT_DIR" api
 
 echo "▶ 1/5 postgres + minio (docker)…"
 docker compose -f docker-compose.yml -f docker-compose.minio.yml up -d postgres minio minio-init >/dev/null
+in_postgres() { docker compose exec -T postgres "$@" </dev/null; }
+# Over TCP: while it sets itself up, Postgres answers on its socket only, then restarts.
+for _ in $(seq 1 60); do
+  if in_postgres pg_isready -q -h 127.0.0.1 -U littlelove; then break; fi
+  sleep 1
+done
+if [[ -z "$(in_postgres psql -U littlelove -tAc "SELECT 1 FROM pg_database WHERE datname = 'littlelove_sim'")" ]]; then
+  in_postgres createdb -U littlelove littlelove_sim
+fi
 
 echo "▶ 2/5 api server (cargo run → ${SERVER_URL}, auto-migrates)…"
 PORT="$API_PORT" \
@@ -132,7 +169,7 @@ for _ in $(seq 1 90); do
 done
 echo
 if ! curl -s -o /dev/null -w '%{http_code}' "$SERVER_URL/health" 2>/dev/null | grep -q 200; then
-  echo "✗ api did not become healthy. Log tail:" >&2; tail -30 "$SERVER_LOG" >&2; stop_own_processes "$ROOT_DIR"; exit 1
+  echo "✗ api did not become healthy. Log tail:" >&2; tail -30 "$SERVER_LOG" >&2; stop_own_processes "$ROOT_DIR" api; exit 1
 fi
 
 echo "▶ 3/5 seed + pair the couple (dev-only)…"
@@ -145,8 +182,6 @@ echo "▶ 4/5 build + install per partner…"
 # incremental after the first, so the second partner is quick.
 APP="$ROOT_DIR/app/build/ios/iphonesimulator/Runner.app"
 open -a Simulator
-
-booted() { [[ "$(xcrun simctl list devices booted)" == *"$1"* ]]; }
 
 boot() { # $1 = udid  $2 = display name
   if booted "$1"; then return; fi
@@ -195,7 +230,7 @@ cat <<EOF
   api:      $SERVER_URL   (log: $SERVER_LOG)
   court:    $COURT_SIM ($COURT_UDID)
   kaitlyn:  $KAITLYN_SIM ($KAITLYN_UDID)
-  Both are signed in and paired. Send a message on one, edit it, watch it update
+  ${ONLY:+Only $ONLY was started. }The couple is signed in and paired. Send a message on one, edit it, watch it update
   on the other (with the "edited" marker).
 
   Re-launch after a code change: re-run this script (identities persist per sim).

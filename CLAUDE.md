@@ -41,8 +41,10 @@ containers, simulators and servers slow it down and fill its disk. **Before you
 report work as complete, close what you started:**
 
 - `./scripts/dev-down.sh`: stops this checkout's api server, tunnels,
-  containers, and the simulators `sim-couple.sh` booted. Its database and
-  photos stay, so you can pick the work up again.
+  `flutter run`, containers, and the simulators `sim-couple.sh` booted. Its
+  database and photos stay, so you can pick the work up again.
+- **Exception: Court is testing on the phones against this checkout.** Leave it
+  running, say so in your report, and close it once Court is done.
 - Once the work is merged or dropped, and before you remove the worktree:
   `./scripts/dev-down.sh --wipe`. It also deletes that worktree's database,
   photos and image, for good. If the test phones were signed in against this
@@ -52,7 +54,8 @@ report work as complete, close what you started:**
   `-v`, its unnamed storage stays behind.
 - Close only what you started. `./scripts/dev-down.sh --gone` lists what
   deleted worktrees left. Show Court the list, then remove what they approve
-  with `--delete <name>...`.
+  with `--delete <name>...`. It refuses data it can't prove is this repo's,
+  which is why `--wipe` comes before removing a worktree.
 
 ## Check your work on the simulator
 
@@ -68,6 +71,9 @@ that looks wrong.
   and this app is the exception. The script checks memory, load and CI before
   each build and boot, and waits for room. `./scripts/sim-couple.sh load` shows
   the state; if the Mac struggles, use `--only court`.
+- **Shared with other worktrees:** every worktree uses the same two simulators
+  by default. If another one has them, the script says so; pick others with
+  `COURT_SIM`/`KAITLYN_SIM`.
 - **What it can't show:** push, the icon badge from a push, the app lock (the
   script turns it off) and camera. Those need the phones.
 
@@ -83,7 +89,8 @@ side by side without colliding. `source scripts/dev-env.sh` to load them.
 
 **Caveat:** `dev-phones` and `dev-attachments` use fixed MinIO ports
 (9000/9001), and the ngrok domains are fixed too, so only one worktree can run
-those at a time. A second one fails with "port is already allocated"; free it by
+those at a time. A second one refuses to start, or fails with "port is already
+allocated". Once you've checked nobody is using the other one, free it by
 stopping the other worktree's MinIO (`docker stop
 <other-COMPOSE_PROJECT_NAME>-minio-1`, which is reversible and loses no data),
 not by tearing it down. `sim-couple` gives each worktree its own MinIO ports

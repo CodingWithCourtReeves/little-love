@@ -2,46 +2,70 @@
 # scripts/dev-lib.sh
 # Shared by sim-couple.sh, dev-phones.sh and dev-down.sh. Source it; it only defines functions.
 
-# Runs a command, but gives up after $1 seconds. macOS has no `timeout`.
+# Runs a command, but kills it after $1 seconds. macOS has no `timeout`. It has to be a real
+# kill: docker ignores the alarm signal, so an alarm alone would leave it hanging.
 with_limit() {
   local seconds="$1"
   shift
-  perl -e 'alarm shift; exec @ARGV or exit 127' "$seconds" "$@"
+  perl -e '
+    my $seconds = shift;
+    my $pid = fork;
+    exit 126 unless defined $pid;
+    if (!$pid) { exec @ARGV or exit 127 }
+    $SIG{ALRM} = sub { kill "KILL", $pid; waitpid $pid, 0; exit 124 };
+    alarm $seconds;
+    waitpid $pid, 0;
+    exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+  ' "$seconds" "$@"
 }
 
 # Whether Docker answers. When Docker Desktop is stuck, every docker command hangs instead of
 # failing, so ask this before the first one.
 docker_answers() { with_limit 10 docker ps -q >/dev/null 2>&1; }
 
-# The dev programs started from checkout $1, one process id per line: the api server, the ngrok
-# tunnels and `flutter run`. It goes by each program's working folder, so another worktree's
-# server is never taken for this one's, and a stale pid file can't point at a stranger.
-own_processes() {
-  local root="$1" pid path args dir
-  root="$(cd "$root" && pwd -P)" || return 1
+# This repo's dev programs of the given kinds, from any checkout, one "<pid> <folder>" per line.
+#   api      the api server, and the `cargo run` that starts it
+#   tunnels  the ngrok tunnels to the phones
+#   flutter  `flutter run`, as used for hot reload
+dev_processes() {
+  local pid path args kind
   while read -r pid path; do
     case "${path##*/}" in
-      littlelove-api) ;;
+      littlelove-api) kind=api ;;
       cargo | ngrok | dart | dartvm)
         args="$(ps -o args= -p "$pid" 2>/dev/null)" || continue
         case "$args" in
-          *"cargo run -p littlelove-api"* | *"ngrok start llove-"* | *"flutter_tools.snapshot run"*) ;;
+          *"cargo run -p littlelove-api"*) kind=api ;;
+          *"ngrok start llove-"*) kind=tunnels ;;
+          *"flutter_tools.snapshot run"*) kind=flutter ;;
           *) continue ;;
         esac
         ;;
       *) continue ;;
     esac
-    dir="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
-    if [[ "$dir" == "$root" || "$dir" == "$root/app" || "$dir" == "$root/server" ]]; then
-      echo "$pid"
-    fi
+    if [[ " $* " != *" $kind "* ]]; then continue; fi
+    echo "$pid $(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
   done < <(ps -Axo pid=,comm=)
 }
 
-# Stops them, and waits until they are gone so their ports are free.
+# The process ids of those started from checkout $1. It goes by each program's working folder,
+# so another worktree's server is never taken for this one's, and a stale pid file can't point
+# at a stranger.
+own_processes() {
+  local root pid dir
+  root="$(cd "$1" && pwd -P)" || return 1
+  shift
+  while read -r pid dir; do
+    if [[ "$dir" == "$root" || "$dir" == "$root/app" || "$dir" == "$root/server" ]]; then
+      echo "$pid"
+    fi
+  done < <(dev_processes "$@")
+}
+
+# Stops checkout $1's programs of the given kinds, and waits until their ports are free.
 stop_own_processes() {
-  local root="$1" pids pid
-  pids="$(own_processes "$root")" || return 1
+  local pids pid
+  pids="$(own_processes "$@")" || return 1
   for pid in $pids; do kill "$pid" 2>/dev/null || true; done
   for _ in $(seq 1 20); do
     local left=""
@@ -53,16 +77,36 @@ stop_own_processes() {
   return 1
 }
 
+# Whether simulator $1 is on.
+booted() { [[ "$(with_limit 60 xcrun simctl list devices booted)" == *"$1"* ]]; }
+
 # Shuts down the simulators sim-couple.sh booted from checkout $1. One that was already on when
-# the script ran is not in the list, so it stays on.
+# the script ran is not in the list, so it stays on. Fails if one wouldn't shut down, and keeps
+# it in the list for the next try.
 stop_own_simulators() {
-  local list="$1/.dev/booted-sims" udid
+  local list="$1/.dev/booted-sims" udid left=""
   if [[ ! -f "$list" ]]; then return 0; fi
   while read -r udid; do
     if [[ -z "$udid" ]]; then continue; fi
-    with_limit 60 xcrun simctl shutdown "$udid" 2>/dev/null || true
+    with_limit 60 xcrun simctl shutdown "$udid" 2>/dev/null </dev/null || true
+    if booted "$udid" </dev/null; then left+="$udid"$'\n'; fi
   done < "$list"
-  rm -f "$list"
+  if [[ -z "$left" ]]; then rm -f "$list"; return 0; fi
+  printf '%s' "$left" > "$list"
+  echo "Still on after being asked to shut down: ${left//$'\n'/ }" >&2
+  return 1
+}
+
+# The folder of another worktree of $1 that booted simulator $2, if there is one.
+simulator_user() {
+  local root path
+  root="$(cd "$1" && pwd -P)" || return 1
+  while read -r path; do
+    if [[ "$path" != "$root" ]] && grep -qxF "$2" "$path/.dev/booted-sims" 2>/dev/null; then
+      echo "$path"
+      return 0
+    fi
+  done < <(git -C "$root" worktree list --porcelain | sed -n 's/^worktree //p')
 }
 
 # --- How busy the Mac is ---------------------------------------------------------------------
