@@ -8,10 +8,13 @@ import 'package:littlelove/conversation/message_content.dart';
 import 'package:littlelove/conversation/message_db.dart';
 import 'package:littlelove/conversation/message_store.dart';
 import 'package:littlelove/conversation/room_message_router.dart';
+import 'package:littlelove/conversation/typing_state.dart';
 import 'package:littlelove/crypto/ecdh.dart';
 import 'package:littlelove/identity/current_identity.dart';
 import 'package:littlelove/identity/keypair.dart';
+import 'package:littlelove/inbox/active_room_provider.dart';
 import 'package:littlelove/inbox/inbox_state.dart';
+import 'package:littlelove/inbox/read_report.dart';
 import 'package:littlelove/inbox/room.dart';
 import 'package:littlelove/outbox/outbox_store.dart';
 import 'package:littlelove/pairing/encryption.dart';
@@ -51,9 +54,11 @@ class _ShakyDb extends SqliteMessageDb {
 
   final failing = <String>{};
   final held = <String, Completer<void>>{};
+  final saves = <String>[];
 
   @override
   Future<void> upsert(Msg msg, {required String roomId}) async {
+    saves.add(msg.id);
     await held[msg.id]?.future;
     if (failing.contains(msg.id)) throw StateError('disk full');
     return super.upsert(msg, roomId: roomId);
@@ -64,7 +69,10 @@ void main() {
   late DerivedIdentity court;
   late DerivedIdentity kaitlyn;
   late Uint8List key;
+  late Uint8List myKey;
   late _ShakyDb db;
+  late RoomMessageRouter router;
+  late MemoryOutboxStore outbox;
   final failures = <Object>[];
 
   setUpAll(() {
@@ -84,6 +92,12 @@ void main() {
       peerX25519Pub: court.x25519PublicKey,
       roomId: _room,
     );
+    // My own copy of a message is encrypted to myself.
+    myKey = await deriveRoomKey(
+      me: court,
+      peerX25519Pub: court.x25519PublicKey,
+      roomId: _room,
+    );
     final raw = await databaseFactory.openDatabase(
       inMemoryDatabasePath,
       options: OpenDatabaseOptions(
@@ -94,6 +108,7 @@ void main() {
     addTearDown(raw.close);
     db = _ShakyDb(raw);
     failures.clear();
+    outbox = MemoryOutboxStore();
   });
   tearDown(() => expect(failures, isEmpty));
 
@@ -125,7 +140,10 @@ void main() {
     roomId: _room,
     from: from,
     ts: DateTime.utc(2026, 6, 10, 12).add(Duration(seconds: id.codeUnitAt(2))),
-    body: await encryptOutgoing(key, content.encode()),
+    body: await encryptOutgoing(
+      from == 'court' ? myKey : key,
+      content.encode(),
+    ),
     replayed: replayed,
     clientMsgId: clientMsgId,
   );
@@ -140,7 +158,7 @@ void main() {
         ),
         currentIdentityProvider.overrideWith((_) async => court),
         messageDbProvider.overrideWith((_) async => db),
-        outboxStoreProvider.overrideWith((_) async => MemoryOutboxStore()),
+        outboxStoreProvider.overrideWith((_) async => outbox),
       ],
     );
     addTearDown(c.dispose);
@@ -149,7 +167,7 @@ void main() {
 
   Future<_FakeConn> connect(ProviderContainer c) async {
     final conn = _FakeConn();
-    final router = c.read(roomMessageRouterProvider);
+    router = c.read(roomMessageRouterProvider);
     // A message that can't be saved fails its handler; the app reports it.
     runZonedGuarded(() => router.attach(conn), (e, _) => failures.add(e));
     conn.emit(rooms());
@@ -159,8 +177,21 @@ void main() {
     return conn;
   }
 
-  Future<void> settle() =>
-      Future<void>.delayed(const Duration(milliseconds: 150));
+  /// Everything emitted so far is handled.
+  Future<void> settle() async {
+    await pumpEventQueue();
+    await router.idle();
+  }
+
+  /// [id] is being saved, and held there. Release it with the result.
+  Future<Completer<void>> hold(_FakeConn conn, String id) async {
+    final gate = db.held[id] = Completer<void>();
+    conn.emit(await frame(id, TextContent(id)));
+    while (!db.saves.contains(id)) {
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+    }
+    return gate;
+  }
 
   /// The id the next connection asks to catch up from.
   Future<Object?> nextAsksFrom(ProviderContainer c) async =>
@@ -201,7 +232,7 @@ void main() {
             createdAt: r.createdAt,
           ),
       ]);
-      c.read(roomMessageRouterProvider).attach(conn);
+      router = c.read(roomMessageRouterProvider)..attach(conn);
       conn.emit(await frame('01Z', const TextContent('now'), replayed: false));
       await settle();
       expect(await savedIds(), ['01A', '01B', '01Z']);
@@ -268,10 +299,9 @@ void main() {
     test('a later message does not count while an earlier one is still being '
         'saved', () async {
       final (_, conn) = await caughtUp();
-      final gate = db.held['01C'] = Completer<void>();
-      conn.emit(await frame('01C', const TextContent('c')));
+      final gate = await hold(conn, '01C');
       conn.emit(await frame('01D', const TextContent('d')));
-      await settle();
+      await pumpEventQueue();
       expect(await db.highWaterMark(_room), '01B');
 
       gate.complete();
@@ -424,6 +454,213 @@ void main() {
     },
   );
 
+  group('while catching up', () {
+    test('a message of mine the server has is not sent again', () async {
+      final (c, conn) = await caughtUp();
+      await outbox.enqueue(
+        clientMsgId: 'c1',
+        roomId: _room,
+        bodies: const {'court': 'x'},
+      );
+      c
+          .read(messageStoreProvider(_room).notifier)
+          .add(
+            Msg(
+              id: 'c1',
+              clientMsgId: 'c1',
+              from: 'court',
+              to: _room,
+              body: 'hi',
+              ts: DateTime.utc(2030),
+              sendStatus: SendStatus.sending,
+            ),
+          );
+      final gate = await hold(conn, '01C');
+      conn.emit(
+        await frame(
+          '01Z',
+          const TextContent('hi'),
+          replayed: false,
+          from: 'court',
+          clientMsgId: 'c1',
+        ),
+      );
+      await pumpEventQueue();
+
+      expect(await outbox.pending(), isEmpty);
+      final mine = c
+          .read(messageStoreProvider(_room))
+          .singleWhere((m) => m.clientMsgId == 'c1');
+      expect(mine.sendStatus, SendStatus.sent);
+      gate.complete();
+      await settle();
+    });
+
+    test('a message not on screen yet is not reported read', () async {
+      final (c, conn) = await caughtUp();
+      c.read(activeRoomProvider.notifier).state = _room;
+      final gate = await hold(conn, '01D');
+      conn.emit(await frame('01E', const TextContent('e')));
+      conn.emit(const UnreadFrame(roomId: _room, count: 2));
+      await pumpEventQueue();
+      expect(c.read(readReportProvider)[_room], isNot('01E'));
+      gate.complete();
+      await settle();
+    });
+
+    test('a message already here leaves the typing bubble alone', () async {
+      final (c, conn) = await caughtUp();
+      c.read(typingProvider(_room).notifier).setTyping(true);
+      conn.emit(await frame('01C', const TextContent('c')));
+      await settle();
+      expect(c.read(typingProvider(_room)), isTrue);
+      c.read(typingProvider(_room).notifier).setTyping(false);
+    });
+
+    test('a send I cancelled stays gone', () async {
+      final (c, conn) = await caughtUp();
+      final store = c.read(messageStoreProvider(_room).notifier);
+      store.remove('c1');
+      conn.emit(
+        await frame(
+          '01Z',
+          const TextContent('oops'),
+          replayed: false,
+          from: 'court',
+          clientMsgId: 'c1',
+        ),
+      );
+      conn.emit(await frame('01Z', const TextContent('oops'), from: 'court'));
+      await settle();
+      expect(
+        [for (final m in c.read(messageStoreProvider(_room))) m.id],
+        ['01A', '01B'],
+      );
+    });
+
+    test('what is already caught up on is not handled again', () async {
+      final (_, conn) = await caughtUp();
+      db.saves.clear();
+      conn.emit(await frame('01A', const TextContent('a')));
+      conn.emit(await frame('01C', const TextContent('c')));
+      await settle();
+      expect(db.saves, ['01C']);
+    });
+
+    test('a sign-out that stops halfway loses nothing', () async {
+      final (c, conn) = await caughtUp();
+      final gate = await hold(conn, '01C');
+      conn.emit(await frame('01D', const TextContent('d')));
+      await pumpEventQueue();
+      final stop = router.stop();
+      gate.complete();
+      await stop;
+      router.start();
+      expect(await nextAsksFrom(c), '01C');
+    });
+  });
+
+  group('an edit that came in before its message', () {
+    test('shows after a relaunch in between', () async {
+      final (_, conn) = await caughtUp();
+      const edit = EditContent(targetId: '01C', text: 'new');
+      conn.emit(await frame('01D', edit, replayed: false));
+      await settle();
+
+      final c = launch();
+      final next = await connect(c);
+      next.emit(await frame('01C', const TextContent('old')));
+      next.emit(await frame('01D', edit));
+      await settle();
+      expect(c.read(messageStoreProvider(_room)).last.body, 'new');
+      expect((await db.messagesFor(_room)).last.body, 'new');
+    });
+
+    test('is not pushed out by someone else\'s', () async {
+      final (c, conn) = await caughtUp();
+      conn.emit(
+        await frame(
+          '01D',
+          const EditContent(targetId: '01C', text: 'hers'),
+          replayed: false,
+        ),
+      );
+      conn.emit(
+        await frame(
+          '01E',
+          const EditContent(targetId: '01C', text: 'forged'),
+          replayed: false,
+          from: 'court',
+        ),
+      );
+      conn.emit(await frame('01C', const TextContent('old')));
+      await settle();
+      expect(c.read(messageStoreProvider(_room)).last.body, 'hers');
+      expect((await db.messagesFor(_room)).last.body, 'hers');
+    });
+  });
+
+  test(
+    'a catch-up cut off after an older change keeps the newer one',
+    () async {
+      final (_, conn) = await caughtUp();
+      const older = EditContent(targetId: '01A', text: 'older');
+      const liked = ReactionContent(targetId: '01A', emoji: '❤️');
+      conn.emit(await frame('01C', older, replayed: false));
+      conn.emit(await frame('01D', liked, replayed: false));
+      conn.emit(
+        await frame(
+          '01E',
+          const EditContent(targetId: '01A', text: 'newer'),
+          replayed: false,
+        ),
+      );
+      conn.emit(
+        await frame(
+          '01F',
+          const ReactionContent(targetId: '01A', emoji: '😂'),
+          replayed: false,
+        ),
+      );
+      await settle();
+
+      final next = await connect(launch());
+      next.emit(await frame('01C', older));
+      next.emit(await frame('01D', liked));
+      await settle();
+      final saved = (await db.messagesFor(_room)).first;
+      expect(saved.body, 'newer');
+      expect(saved.reactions, {'kaitlyn': '😂'});
+    },
+  );
+
+  test('a change missing from the rows loaded at launch applies when it comes '
+      'again', () {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final store = c.read(messageStoreProvider(_room).notifier);
+    final row = Msg(
+      id: '01A',
+      from: 'kaitlyn',
+      to: _room,
+      body: 'old',
+      ts: DateTime.utc(2026),
+    );
+    void edit() => store.applyEdit(
+      '01A',
+      requestedBy: 'kaitlyn',
+      text: 'new',
+      changeId: '01B',
+    );
+    store.add(row);
+    edit();
+    // Loaded before the edit was saved.
+    store.seedChanges(const {});
+    store.setAll([row]);
+    edit();
+    expect(c.read(messageStoreProvider(_room)).single.body, 'new');
+  });
+
   test('updating from a build that lost messages fetches everything '
       'once', () async {
     final raw = await databaseFactory.openDatabase(
@@ -452,6 +689,16 @@ void main() {
     await db.purgeRoom(_room);
     expect(await db.appliedChanges(), isEmpty);
 
+    await db.upsert(
+      Msg(
+        id: '01A',
+        from: 'court',
+        to: _room,
+        body: 'a',
+        ts: DateTime.utc(2026),
+      ),
+      roomId: _room,
+    );
     await db.applyEdit('01A', requestedBy: 'court', text: 'x', changeId: '01C');
     expect(await db.appliedChanges(), hasLength(1));
     await db.clear();

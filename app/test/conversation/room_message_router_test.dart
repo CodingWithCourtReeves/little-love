@@ -150,7 +150,18 @@ Future<ProviderContainer> _container({
       ...overrides,
     ],
   );
-  addTearDown(container.dispose);
+  addTearDown(() async {
+    // Or the router may still be writing when the db is closed after this. A
+    // test that leaves a message held on purpose gives up waiting.
+    if (container.exists(roomMessageRouterProvider)) {
+      await pumpEventQueue();
+      await container
+          .read(roomMessageRouterProvider)
+          .idle()
+          .timeout(const Duration(seconds: 2), onTimeout: () {});
+    }
+    container.dispose();
+  });
   await container.read(liveConnectionProvider.future);
   await container.read(currentIdentityProvider.future);
   await container.read(messageDbProvider.future);
@@ -200,11 +211,11 @@ Future<void> outboxDrained(OutboxStore outbox) async {
 }
 
 /// The router writes the local projection after the store: wait until [id] is
-/// saved there, and for what follows its insert.
+/// saved there.
 Future<void> dbSettledAt(MessageDb db, String roomId, String id) async {
   for (var i = 0; i < 2000; i++) {
     final saved = await db.messagesFor(roomId);
-    if (saved.any((m) => m.id == id)) return pumpEventQueue();
+    if (saved.any((m) => m.id == id)) return;
     await Future<void>.delayed(const Duration(milliseconds: 1));
   }
   throw StateError('db never reached $id');
@@ -2204,11 +2215,6 @@ void main() {
         }
         await Future<void>.delayed(const Duration(milliseconds: 1));
       }
-      // A replayed one moves the high-water mark after that.
-      while (replayed && await r.db.highWaterMark('room1') == null) {
-        await Future<void>.delayed(const Duration(milliseconds: 1));
-      }
-      await pumpEventQueue();
       return feedback.reactionCount;
     }
 

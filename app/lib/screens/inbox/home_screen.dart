@@ -821,8 +821,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   /// Unsend a message for everyone. Optimistically tombstone it locally, then
   /// fan out a `kind:"delete"` control message through the same outbox path as
-  /// a reaction. The partner applies the tombstone on receipt; both sides
-  /// re-apply it on every reconnect (the delete replays after its target).
+  /// a reaction. The partner applies the tombstone on receipt, and both sides
+  /// apply it again if catching up brings it (always after its target).
   Future<void> _sendDelete(WidgetRef ref, Room room, String targetId) async {
     ref
         .read(messageStoreProvider(room.roomId).notifier)
@@ -850,8 +850,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// locally (the new text shows at once; any link preview pops in when our own
   /// self-copy echoes back, like a fresh send), then fan out a `kind:"edit"`
   /// control message through the same outbox path as a delete. The partner
-  /// applies it on receipt; both sides re-apply it on every reconnect (the edit
-  /// replays after its target). Only the author may edit — enforced on the apply
+  /// applies it on receipt; if catching up brings it again, it changes nothing
+  /// ([MessageStore.applyEdit]). Only the author may edit — enforced on the apply
   /// path in [MessageStore.applyEdit] / [MessageDb.applyEdit].
   Future<void> _sendEdit(
     WidgetRef ref,

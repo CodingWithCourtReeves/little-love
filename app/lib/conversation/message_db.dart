@@ -184,6 +184,10 @@ abstract class MessageDb {
     if (oldV < 10) await _createPendingReads(db);
     if (oldV < 11) {
       await _createAppliedChanges(db);
+      // One edit waiting per person now, not one per message. Any it held come
+      // again with everything else, see below.
+      await db.execute('DROP TABLE IF EXISTS pending_edits');
+      await _createPendingEdits(db);
       // Older builds moved the mark past messages they had missed. Forget it,
       // so the next connection fetches everything once and fills those gaps.
       await db.delete('room_sync');
@@ -268,14 +272,16 @@ abstract class MessageDb {
 
   /// Edits that arrived before their target row, applied when the target lands
   /// (see [SqliteMessageDb._applyPendingEdit]). Survives restarts so an out-of-
-  /// order edit still re-applies after a replay reorder. Mirrors [tombstones].
+  /// order edit still re-applies after a replay reorder. One per person who sent
+  /// one: a forged edit mustn't push out the author's.
   static Future<void> _createPendingEdits(Database db) async {
     await db.execute('''
       CREATE TABLE pending_edits (
-        target_id    TEXT PRIMARY KEY,
+        target_id    TEXT NOT NULL,
         requested_by TEXT NOT NULL,
         body         TEXT NOT NULL,
-        link_preview TEXT
+        link_preview TEXT,
+        PRIMARY KEY (target_id, requested_by)
       )
     ''');
   }
@@ -353,8 +359,9 @@ abstract class MessageDb {
   /// [MessageStore.seedUnsent] on hydrate.
   Future<Map<String, String>> unsentBy();
 
-  /// The newest change applied per message and [ChangeSlot], across rooms, for
-  /// seeding [MessageStore.seedChanges] on hydrate.
+  /// The newest change applied to each [ChangeSlot], across rooms, for seeding
+  /// [MessageStore.seedChanges] on hydrate. Leaves out edits still waiting for
+  /// their message: the store has to take those when they come again.
   Future<Map<ChangeSlot, String>> appliedChanges();
 
   /// Rooms with any local data (messages, a sync anchor, a draft, an upload). The
@@ -608,7 +615,11 @@ class SqliteMessageDb implements MessageDb {
 
   @override
   Future<Map<ChangeSlot, String>> appliedChanges() async => {
-    for (final r in await _db.query('applied_changes'))
+    for (final r in await _db.rawQuery(
+      'SELECT * FROM applied_changes a WHERE NOT EXISTS ('
+      'SELECT 1 FROM pending_edits p WHERE p.target_id = a.target_id '
+      "AND a.slot = 'edit:' || p.requested_by)",
+    ))
       (target: r['target_id'] as String, slot: r['slot'] as String):
           r['change_id'] as String,
   };
@@ -802,18 +813,16 @@ class SqliteMessageDb implements MessageDb {
     await _noteApplied(change, changeId);
   }
 
-  /// Apply a pending edit recorded for [id] when its row finally lands, if the
-  /// edit's requester authored the message ([fromUser]); a spoofed pending edit
-  /// is dropped. Consumes the pending row either way. No-op if none pending.
+  /// Apply the edit its author ([fromUser]) made to [id] before the row landed,
+  /// if any, and forget every edit waiting for it.
   Future<void> _applyPendingEdit(String id, String fromUser) async {
     final pend = await _db.query(
       'pending_edits',
-      where: 'target_id = ?',
-      whereArgs: [id],
+      where: 'target_id = ? AND requested_by = ?',
+      whereArgs: [id, fromUser],
       limit: 1,
     );
-    if (pend.isEmpty) return;
-    if (pend.first['requested_by'] == fromUser) {
+    if (pend.isNotEmpty) {
       await _writeEdit(
         id,
         pend.first['body'] as String,

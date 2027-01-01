@@ -1065,7 +1065,7 @@ async fn handle_subscribe(
                 }
                 other => {
                     warn!(room_id = %room_id, "replay: no sender: {:?}", other.err());
-                    send_error(tx, "Internal", "");
+                    send_error(tx, error_codes::INTERNAL, "");
                     return;
                 }
             },

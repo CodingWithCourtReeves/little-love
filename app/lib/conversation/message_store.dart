@@ -5,12 +5,9 @@ import '../wire/message.dart';
 import 'change_slot.dart';
 import 'link_preview.dart';
 
-/// An edit that arrived before its target row, held until the row lands. Carries
-/// the requester so authorship can be re-validated at apply time (see
-/// [MessageStore._maybeApplyEdit]).
+/// An edit that arrived before its target row, held until the row lands.
 class _PendingEdit {
-  const _PendingEdit(this.requestedBy, this.text, this.preview);
-  final String requestedBy;
+  const _PendingEdit(this.text, this.preview);
   final String text;
   final LinkPreview? preview;
 }
@@ -36,6 +33,10 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   /// them. A late self-copy echo for one of these must not resurrect the
   /// bubble (see [reconcile]).
   final Set<String> _cancelled = {};
+
+  /// Server ids of cancelled sends that had reached the server after all, from
+  /// their echo. Catching up brings them again, without their client id.
+  final Set<String> _cancelledEchoes = {};
 
   /// Server ids I deleted for myself only (see [deleteForMe]). Unlike
   /// [_deleted] there's no author check: no frame is sent, so nobody else can
@@ -65,14 +66,14 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   /// it when the row finally lands, instead of dropping it on the floor.
   final Set<String> _read = {};
 
-  /// Edits for messages not yet in the buffer, keyed `targetId → edit`. An edit
-  /// frame can arrive before its target — the target hasn't been received, or
-  /// the optimistic→server-id reconcile hasn't happened yet (routine for a link-
-  /// preview send, whose echo trails the partner's frames). Recording it here
-  /// lets [add]/[reconcile] apply it when the row lands instead of dropping it.
-  /// Latest edit wins; the requester is kept so authorship is re-validated on
-  /// apply (a spoofed deferred edit must not mutate the target).
-  final Map<String, _PendingEdit> _edited = {};
+  /// Edits for messages not yet in the buffer. An edit frame can arrive before
+  /// its target: the target hasn't been received, or the optimistic→server-id
+  /// reconcile hasn't happened yet (routine for a link-preview send, whose echo
+  /// trails the partner's frames). Recording it here lets [add]/[reconcile]
+  /// apply it when the row lands instead of dropping it. The latest edit wins,
+  /// but only over one by the same person: who wrote the message isn't known
+  /// until it lands, and a forged edit mustn't push out the author's.
+  final Map<ChangeSlot, _PendingEdit> _edited = {};
 
   /// The server id of the newest change applied to each [ChangeSlot]. Mirrors
   /// `applied_changes` in [MessageDb]: catching up can bring an older edit or
@@ -108,6 +109,7 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
   void add(Msg msg) {
     if (_validlyTombstoned(msg.id, msg.from)) return;
     if (_deletedForMe.contains(msg.id)) return;
+    if (_cancelledEchoes.contains(msg.id)) return;
     if (state.any((m) => m.id == msg.id)) return;
     // A read receipt and/or an edit for this id may have arrived before the row
     // did; apply them now rather than leaving the bubble stale.
@@ -133,13 +135,12 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
       ? msg
       : msg.copyWith(sendStatus: SendStatus.read);
 
-  /// Apply any deferred edit recorded for [msg]'s id (consuming it), re-checking
-  /// that the edit's requester authored the message. A spoofed deferred edit is
-  /// dropped, leaving the message unchanged.
+  /// Apply the edit its author made to [msg] before it got here, if any. One by
+  /// anyone else is dropped, leaving the message unchanged.
   Msg _maybeApplyEdit(Msg msg) {
-    final e = _edited.remove(msg.id);
-    if (e == null || msg.from != e.requestedBy) return msg;
-    return _withEdit(msg, e.text, e.preview);
+    final e = _edited[editSlot(msg.id, msg.from)];
+    _edited.removeWhere((change, _) => change.target == msg.id);
+    return e == null ? msg : _withEdit(msg, e.text, e.preview);
   }
 
   /// [base] rewritten with edited text/preview and the edited flag set. Built by
@@ -254,7 +255,7 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
     if (_alreadyApplied(change, changeId)) return;
     final idx = state.indexWhere((m) => m.id == targetId);
     if (idx < 0) {
-      _edited[targetId] = _PendingEdit(requestedBy, text, preview);
+      _edited[change] = _PendingEdit(text, preview);
       _noteApplied(change, changeId);
       return;
     }
@@ -295,7 +296,10 @@ class MessageStore extends FamilyNotifier<List<Msg>, String> {
     if (idx == -1) {
       // No optimistic row to swap. If the user cancelled this send while it was
       // in flight, a late echo must not re-add it — drop the orphan echo.
-      if (_cancelled.contains(clientMsgId)) return;
+      if (_cancelled.contains(clientMsgId)) {
+        _cancelledEchoes.add(server.id);
+        return;
+      }
       add(server);
       return;
     }
